@@ -1,4 +1,4 @@
-name: Release WorkBuddy Skill ZIP
+name: Release WorkBuddy Skill Suite ZIPs
 
 on:
   push:
@@ -17,6 +17,12 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+    outputs:
+      sha_xray_zip: ${{ steps.pack.outputs.sha_xray_zip }}
+      sha_shield_zip: ${{ steps.pack.outputs.sha_shield_zip }}
+      sha_xray_sbom: ${{ steps.pack.outputs.sha_xray_sbom }}
+      sha_shield_sbom: ${{ steps.pack.outputs.sha_shield_sbom }}
+      sha_sums: ${{ steps.pack.outputs.sha_sums }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -25,38 +31,72 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
-      - name: Verify release tag matches SKILL.md version and is on main
+      - name: Verify release tag matches both SKILL.md and AST-parsed VERSION constants on main
         shell: bash
         run: |
           set -euo pipefail
           TAG_VER="${GITHUB_REF_NAME#v}"
-          SKILL_VER="$(python -B -c "import sys; sys.path.insert(0, 'tools'); from pathlib import Path; from validate_skill import parse_frontmatter; fm, _ = parse_frontmatter(Path('skills/repo-xray/SKILL.md').read_text(encoding='utf-8')); print(fm.get('version', ''))")"
-          echo "Tag version: ${TAG_VER} | SKILL.md version: ${SKILL_VER}"
-          test "${TAG_VER}" = "${SKILL_VER}"
+          python -B - "${TAG_VER}" <<'PY'
+          import ast, sys
+          from pathlib import Path
+          tag_ver = sys.argv[1]
+          sys.path.insert(0, "tools")
+          from validate_skill import parse_frontmatter
+          def read_ver_ast(p: str) -> str:
+              tree = ast.parse(Path(p).read_text(encoding="utf-8"), filename=p)
+              for node in tree.body:
+                  if isinstance(node, ast.Assign):
+                      for t in node.targets:
+                          if isinstance(t, ast.Name) and t.id == "VERSION" and isinstance(node.value, ast.Constant):
+                              return str(node.value.value)
+              return ""
+          fm_x, _ = parse_frontmatter(Path("skills/repo-xray/SKILL.md").read_text(encoding="utf-8"))
+          fm_s, _ = parse_frontmatter(Path("skills/repo-shield/SKILL.md").read_text(encoding="utf-8"))
+          vals = {
+              "tag": tag_ver,
+              "repo-xray SKILL.md": fm_x.get("version"),
+              "repo-shield SKILL.md": fm_s.get("version"),
+              "xray_guard.VERSION": read_ver_ast("skills/repo-xray/scripts/xray_guard.py"),
+              "safety_rules.VERSION": read_ver_ast("skills/repo-shield/scripts/safety_rules.py"),
+          }
+          print("AST Version check:", vals)
+          assert len(set(vals.values())) == 1, f"Version mismatch: {vals}"
+          PY
           git merge-base --is-ancestor "${GITHUB_SHA}" origin/main
-      - name: Run full offline tests, adversarial eval & self-scan
+      - name: Run full offline tests, adversarial eval & dual self-scan
         shell: bash
         run: |
           set -euo pipefail
           python -B -m unittest discover -s tests -v
           python -B tools/run_security_eval.py
-          python -B skills/repo-xray/scripts/repo_safety.py skills/repo-xray --strict
-      - name: Build deterministic WorkBuddy ZIP, verify parity, AST SBOM & SHA256SUMS
+          python -B skills/repo-shield/scripts/repo_safety.py skills/repo-xray --strict
+          python -B skills/repo-shield/scripts/repo_safety.py skills/repo-shield --strict
+      - id: pack
+        name: Build deterministic dual WorkBuddy ZIPs, verify parity, AST SBOMs & SHA256SUMS
         shell: bash
         run: |
           set -euo pipefail
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           python -B tools/build_workbuddy_zips.py --out-dir dist
           python -B tools/validate_skill.py skills/repo-xray --zip dist/repo-xray-workbuddy.zip
-          python -B tools/generate_sbom.py --zip dist/repo-xray-workbuddy.zip --skill-dir skills/repo-xray --out dist/sbom.cdx.json
-          (cd dist && sha256sum repo-xray-workbuddy.zip sbom.cdx.json > SHA256SUMS.txt)
+          python -B tools/validate_skill.py skills/repo-shield --zip dist/repo-shield-workbuddy.zip
+          python -B tools/generate_sbom.py --zip dist/repo-xray-workbuddy.zip --skill-dir skills/repo-xray --out dist/repo-xray.cdx.json
+          python -B tools/generate_sbom.py --zip dist/repo-shield-workbuddy.zip --skill-dir skills/repo-shield --out dist/repo-shield.cdx.json
+          (cd dist && sha256sum repo-xray-workbuddy.zip repo-shield-workbuddy.zip repo-xray.cdx.json repo-shield.cdx.json > SHA256SUMS.txt)
+          echo "sha_xray_zip=$(sha256sum dist/repo-xray-workbuddy.zip | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "sha_shield_zip=$(sha256sum dist/repo-shield-workbuddy.zip | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "sha_xray_sbom=$(sha256sum dist/repo-xray.cdx.json | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "sha_shield_sbom=$(sha256sum dist/repo-shield.cdx.json | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "sha_sums=$(sha256sum dist/SHA256SUMS.txt | awk '{print $1}')" >> "$GITHUB_OUTPUT"
       - name: Upload verified release artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-dist
           path: |
             dist/repo-xray-workbuddy.zip
-            dist/sbom.cdx.json
+            dist/repo-shield-workbuddy.zip
+            dist/repo-xray.cdx.json
+            dist/repo-shield.cdx.json
             dist/SHA256SUMS.txt
           retention-days: 7
 
@@ -75,17 +115,45 @@ jobs:
         with:
           name: release-dist
           path: dist
-      - name: Attest build provenance for ZIP and SBOM
+      - name: Cross-verify downloaded artifacts against build control-plane SHA-256 outputs
+        shell: bash
+        env:
+          EXP_XRAY_ZIP: ${{ needs.build.outputs.sha_xray_zip }}
+          EXP_SHIELD_ZIP: ${{ needs.build.outputs.sha_shield_zip }}
+          EXP_XRAY_SBOM: ${{ needs.build.outputs.sha_xray_sbom }}
+          EXP_SHIELD_SBOM: ${{ needs.build.outputs.sha_shield_sbom }}
+          EXP_SUMS: ${{ needs.build.outputs.sha_sums }}
+        run: |
+          set -euo pipefail
+          printf '%s  dist/repo-xray-workbuddy.zip\n' "$EXP_XRAY_ZIP" | sha256sum -c -
+          printf '%s  dist/repo-shield-workbuddy.zip\n' "$EXP_SHIELD_ZIP" | sha256sum -c -
+          printf '%s  dist/repo-xray.cdx.json\n' "$EXP_XRAY_SBOM" | sha256sum -c -
+          printf '%s  dist/repo-shield.cdx.json\n' "$EXP_SHIELD_SBOM" | sha256sum -c -
+          printf '%s  dist/SHA256SUMS.txt\n' "$EXP_SUMS" | sha256sum -c -
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - name: Attest build provenance for dual ZIPs, dual SBOMs & SHA256SUMS
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: |
             dist/repo-xray-workbuddy.zip
-            dist/sbom.cdx.json
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
-        with:
-          generate_release_notes: true
-          files: |
-            dist/repo-xray-workbuddy.zip
-            dist/sbom.cdx.json
+            dist/repo-shield-workbuddy.zip
+            dist/repo-xray.cdx.json
+            dist/repo-shield.cdx.json
             dist/SHA256SUMS.txt
+      - name: Publish GitHub Release via official gh CLI (zero third-party release action)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            dist/repo-xray-workbuddy.zip \
+            dist/repo-shield-workbuddy.zip \
+            dist/repo-xray.cdx.json \
+            dist/repo-shield.cdx.json \
+            dist/SHA256SUMS.txt \
+            --title "$TAG_NAME" \
+            --generate-notes

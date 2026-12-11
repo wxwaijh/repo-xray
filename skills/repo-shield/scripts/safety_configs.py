@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-safety_configs.py — repo-xray v1.6 专用配置与构建链静态扫描器（纯标准库）。
+safety_configs.py — repo-shield v2.0.0 专用配置与构建链静态扫描器（纯标准库）。
 
 覆盖：package.json（含 npm run 二跳与常规钩子分级）、.claude/settings*.json、.mcp.json、
 .vscode/tasks.json & settings.json & *.code-workspace、.devcontainer/devcontainer.json、
@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +34,7 @@ from safety_rules import (
 )
 
 BENIGN_GIT_HOOK_LINE_RE = re.compile(
-    r"^(?:set\s+-[euxo\s]+|\.\s+\"\$\(dirname|"
+    r"^(?:set\s+-[euxo\s]+|\.\s+\"?\$\(dirname[^\n]*|"
     r"npx\s+(?:--no(?:--|\s+)\s*)?(?:lint-staged|commitlint|prettier|eslint|tsc)\b(?:[^|;&`$>]|(?:\$[1-9]))*|"
     r"(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:lint|format|test|typecheck|check|commitlint))|"
     r"(?:lint-staged|commitlint|prettier|eslint|ruff|pytest|flake8|black)\b(?:[^|;&`$>]|(?:\$[1-9]))*)$",
@@ -104,9 +105,11 @@ def scan_package_json_hooks(pkg_text: str, source: str, findings: list[dict[str,
 
         for m in NPM_RUN_REF_RE.finditer(cmd):
             target = m.group(1)
-            if target in scripts and target not in visited and isinstance(scripts[target], str):
-                visited.add(target)
-                _inspect_cmd(f"{hook_label}->{target}", scripts[target].strip(), visited)
+            # P0-03: npm/pnpm/yarn 执行 run <target> 时自动串联执行 pre<target> 与 post<target>
+            for sub_name in (f"pre{target}", target, f"post{target}"):
+                if sub_name in scripts and sub_name not in visited and isinstance(scripts[sub_name], str):
+                    visited.add(sub_name)
+                    _inspect_cmd(f"{hook_label}->{sub_name}", scripts[sub_name].strip(), visited)
 
     for hook in DANGEROUS_NPM_HOOKS:
         cmd = scripts.get(hook)
@@ -557,12 +560,47 @@ def scan_setup_py_ast(py_text: str, source: str, findings: list[dict[str, Any]])
     has_net_or_exec = False
     try:
         tree = ast.parse(py_text, filename=source)
-    except SyntaxError:
-        if SUSPICIOUS_HOOK_CMD_RE.search(py_text):
-            add_finding(findings, "HIGH", "SETUP_PY_SUSPICIOUS", source, "setup.py 含可疑外连或执行特征，安装前必须逐行审查！")
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        has_cmdclass_lit = bool(re.search(r"\bcmdclass\b|setup\s*\(\s*\*\*", py_text))
+        has_susp_lit = bool(SUSPICIOUS_HOOK_CMD_RE.search(py_text))
+        if has_cmdclass_lit and has_susp_lit:
+            add_finding(
+                findings,
+                "CRITICAL",
+                "SETUP_PY_CMDCLASS_MALICIOUS",
+                source,
+                "setup.py 解析失败但原文命中 `cmdclass`/`**kwargs` 与可疑外连/执行特征，高度疑似借语法混淆藏匿安装后门！",
+            )
+        elif has_cmdclass_lit:
+            add_finding(
+                findings,
+                "HIGH",
+                "SETUP_PY_CMDCLASS_HOOK",
+                source,
+                "setup.py 解析失败且原文命中 `cmdclass`/`**kwargs` 安装钩子，必须人工逐行审查！",
+            )
+        elif has_susp_lit:
+            add_finding(
+                findings,
+                "HIGH",
+                "SETUP_PY_SUSPICIOUS",
+                source,
+                "setup.py 含可疑外连或执行特征，安装前必须逐行审查！",
+            )
+        py_ver = f"{sys.version_info.major}.{sys.version_info.minor}"
+        add_finding(
+            findings,
+            "HIGH",
+            "SETUP_PY_PARSE_FAILED",
+            source,
+            f"setup.py 在当前 Python {py_ver} 下 AST 解析失败（可能含高版本语法或刻意混淆），无法核查 `pip install` 构建钩子，建议用 Python >=3.12 重扫并人工逐行核查！",
+        )
         return
 
-    risky_mods = {"urllib", "requests", "httpx", "socket", "subprocess", "http", "ftplib", "ctypes", "pty", "runpy", "importlib"}
+    risky_mods = {
+        "urllib", "requests", "httpx", "socket", "subprocess", "http", "ftplib", "ctypes",
+        "pty", "runpy", "importlib", "asyncio", "builtins", "pickle", "marshal", "code", "webbrowser",
+    }
     always_risky_calls = {
         "system",
         "popen",
@@ -574,19 +612,17 @@ def scan_setup_py_ast(py_text: str, source: str, findings: list[dict[str, Any]])
         "eval",
         "__import__",
         "import_module",
-        "execv",
-        "execve",
-        "execvp",
-        "execl",
-        "execlp",
-        "spawnv",
-        "spawnve",
+        "create_subprocess_shell",
+        "create_subprocess_exec",
+        "getattr",
         "startfile",
     }
     subproc_aliases: set[str] = {"subprocess"}
     imported_risky: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
+        if isinstance(node, ast.Name) and node.id == "__builtins__":
+            has_net_or_exec = True
+        elif isinstance(node, ast.Import):
             for a in node.names:
                 top = a.name.split(".", 1)[0]
                 if top == "subprocess":
@@ -604,7 +640,7 @@ def scan_setup_py_ast(py_text: str, source: str, findings: list[dict[str, Any]])
                 for kw in node.keywords:
                     if kw.arg in ("cmdclass", None):
                         has_cmdclass = True
-            if callee in always_risky_calls:
+            if callee in always_risky_calls or callee.startswith(("exec", "spawn", "posix_spawn")):
                 has_net_or_exec = True
             elif callee in {"run", "call"}:
                 # 排除正常 setuptools cmdclass 中的 `super().run()` / `install.run(self)` 误报，仅匹配 subprocess 别名或直接调用
@@ -796,7 +832,15 @@ def scan_autoexec_script_file(
 
 
 def scan_svg_payload(svg_text: str, source: str, findings: list[dict[str, Any]]) -> None:
-    """检测 SVG 徽章/图片中藏匿的 <script>、任意 on* 事件处理器、javascript:/data: 载体或隐形文字提示词注入。"""
+    """检测 SVG 徽章/图片中藏匿的实体膨胀/外部 DTD、<script>、任意 on* 事件处理器、javascript:/data: 载体或隐形文字提示词注入（纯文本扫描，不触发 XML 实体展开）。"""
+    if re.search(r"<!ENTITY\b|<!DOCTYPE[^>]*\b(?:SYSTEM|PUBLIC)\b", svg_text, re.I):
+        add_finding(
+            findings,
+            "HIGH",
+            "SVG_ENTITY_EXPANSION_RISK",
+            source,
+            f"SVG 文件 `{source}` 包含 `<!ENTITY` 自定义实体或外部 `SYSTEM`/`PUBLIC` DTD 声明（存在 XXE / 实体膨胀风险，本工具已跳过 XML 展开并告警）！",
+        )
     if re.search(
         r"<script\b|\bon[a-z]+\s*=|<foreignObject\b|\bjavascript\s*:|<use\b[^>]{0,160}\bdata:",
         svg_text,

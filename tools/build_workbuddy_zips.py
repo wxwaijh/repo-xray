@@ -57,6 +57,7 @@ def build_zip(skill_dir: Path, out_zip: Path) -> list[str]:
             arcname = rel.as_posix()
             if fixed_dt is not None:
                 zinfo = zipfile.ZipInfo(filename=arcname, date_time=fixed_dt)
+                zinfo.create_system = 3  # 固定 POSIX 标识，保证 Windows 与 Linux 构建出完全一致的 ZIP SHA-256
                 zinfo.compress_type = zipfile.ZIP_DEFLATED
                 zinfo.external_attr = 0o100644 << 16
                 zf.writestr(zinfo, file_path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)

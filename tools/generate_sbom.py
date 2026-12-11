@@ -58,35 +58,65 @@ def _read_zip_member_bounded(zf: zipfile.ZipFile, info: zipfile.ZipInfo) -> byte
     return data
 
 
+_FORBIDDEN_RUNTIME_MODS = frozenset({"subprocess", "pty"})
+_OS_EXEC_ATTRS_SBOM = frozenset({"system", "popen", "startfile"})
+
+
 def _extract_imports_and_forbidden_calls(py_source: str, filename: str) -> tuple[set[str], list[str]]:
-    """AST 静态解析全部顶层/动态 import，同时校验运行时脚本不调用 subprocess / os.system / os.popen。"""
+    """AST 静态解析全部顶层/动态 import，严格校验运行时脚本不调用 subprocess/pty/os.system/spawn/动态非常量导入。"""
     tree = ast.parse(py_source, filename=filename)
     imports: set[str] = set()
     forbidden: list[str] = []
+    os_aliases: set[str] = {"os", "posix", "nt"}
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 top = alias.name.split(".", 1)[0].strip()
                 if top:
                     imports.add(top)
-                    if top == "subprocess":
-                        forbidden.append(f"{filename}: 禁止导入 subprocess")
+                    if top in {"os", "posix", "nt"}:
+                        os_aliases.add(alias.asname or top)
+                    if top in _FORBIDDEN_RUNTIME_MODS:
+                        forbidden.append(f"{filename}: 禁止导入 {top}")
         elif isinstance(node, ast.ImportFrom):
             if node.level == 0 and node.module:
                 top = node.module.split(".", 1)[0].strip()
                 if top:
                     imports.add(top)
-                    if top == "subprocess":
-                        forbidden.append(f"{filename}: 禁止从 subprocess 导入")
+                    if top in _FORBIDDEN_RUNTIME_MODS:
+                        forbidden.append(f"{filename}: 禁止从 {top} 导入")
+                    if top in {"os", "posix", "nt"}:
+                        for a in node.names:
+                            if a.name in _OS_EXEC_ATTRS_SBOM or a.name.startswith(("exec", "spawn", "posix_spawn")):
+                                forbidden.append(f"{filename}: 禁止从 {top} 导入 {a.name}")
+                    if top == "asyncio":
+                        for a in node.names:
+                            if a.name in {"create_subprocess_shell", "create_subprocess_exec"}:
+                                forbidden.append(f"{filename}: 禁止导入 asyncio.{a.name}")
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id == "__import__":
                 if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
-                    imports.add(node.args[0].value.split(".", 1)[0].strip())
+                    top = node.args[0].value.split(".", 1)[0].strip()
+                    imports.add(top)
+                    if top in _FORBIDDEN_RUNTIME_MODS:
+                        forbidden.append(f"{filename}: 禁止动态 __import__({top!r})")
+                else:
+                    forbidden.append(f"{filename}: 禁止非常量动态 __import__（无法静态认证零依赖）")
             elif isinstance(node.func, ast.Attribute):
-                if node.func.attr == "import_module" and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
-                    imports.add(node.args[0].value.split(".", 1)[0].strip())
-                if isinstance(node.func.value, ast.Name) and node.func.value.id == "os" and node.func.attr in {"system", "popen"}:
-                    forbidden.append(f"{filename}: 禁止调用 os.{node.func.attr}")
+                if node.func.attr == "import_module":
+                    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                        top = node.args[0].value.split(".", 1)[0].strip()
+                        imports.add(top)
+                        if top in _FORBIDDEN_RUNTIME_MODS:
+                            forbidden.append(f"{filename}: 禁止动态 import_module({top!r})")
+                    else:
+                        forbidden.append(f"{filename}: 禁止非常量动态 import_module（无法静态认证零依赖）")
+                if node.func.attr in {"create_subprocess_shell", "create_subprocess_exec"}:
+                    forbidden.append(f"{filename}: 禁止调用 {node.func.attr}")
+                if isinstance(node.func.value, ast.Name) and node.func.value.id in os_aliases:
+                    if node.func.attr in _OS_EXEC_ATTRS_SBOM or node.func.attr.startswith(("exec", "spawn", "posix_spawn")):
+                        forbidden.append(f"{filename}: 禁止调用 {node.func.value.id}.{node.func.attr}")
     return imports, forbidden
 
 

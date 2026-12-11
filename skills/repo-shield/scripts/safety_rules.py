@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-safety_rules.py — repo-xray v1.6 规则表、Unicode 隐形字符清洗、JSONC 解析与通用辅助库（纯标准库）。
+safety_rules.py — repo-shield v2.0.0 规则表、Unicode 隐形字符清洗、JSONC 解析与通用辅助库（纯标准库）。
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
-VERSION = "1.6.0"
+VERSION = "2.0.0"
 
 # Layer 1: Invisible Unicode smuggling, variation selectors & BiDi override (Trojan Source)
 BIDI_CONTROL_CHARS = frozenset(
@@ -251,7 +251,7 @@ EXTLESS_SCRIPT_REF_RE = re.compile(
     re.I,
 )
 NPM_RUN_REF_RE = re.compile(
-    r"\b(?:npm\s+run(?:-script)?|pnpm\s+(?:run\s+)?|yarn\s+(?:run\s+)?|bun\s+run)\s+([A-Za-z0-9:._-]+)",
+    r"\b(?:(?:npm|pnpm|yarn|bun)\s+(?:(?:--[a-z0-9-]+(?:=\S+)?|-[a-z])\s+)*run(?:-script)?\s+(?:(?:--[a-z0-9-]+(?:=\S+)?|-[a-z])\s+)*|(?:npm|pnpm|yarn|bun)\s+(?=(?:test|start)\b))([A-Za-z0-9:._-]+)",
     re.I,
 )
 
@@ -296,9 +296,9 @@ DANGEROUS_NPM_HOOKS = (
     "postuninstall",
 )
 
-# 常规无外连、无脚本混淆的标准构建/Git 钩子命令：降级为 REVIEW 人工看一眼，避免把 flask/axios 等正规大库误标 HIGH！
+# 常规无外连、无脚本混淆、无 --config/-c/--require/-r 加载外部 JS 的标准构建/Git 钩子命令：降级为 REVIEW，避免大库误报 HIGH！
 BENIGN_NPM_HOOK_RE = re.compile(
-    r"^(?:husky(?:\s+install)?|is-ci\s*\|\|\s*husky(?:\s+install)?|"
+    r"^(?!.*\s(?:-c|--config|-r|--require|--loader|--import)\b)(?:husky(?:\s+install)?|is-ci\s*\|\|\s*husky(?:\s+install)?|"
     r"(?:npm|pnpm|yarn|bun)\s+run\s+(?:build|compile|dist|typecheck|lint|types)|"
     r"(?:tsc|rollup|vite\s+build|tsup|esbuild|webpack|rimraf|shx|lerna|turbo)\b[^|;&`$>]*)$",
     re.I,
@@ -311,8 +311,8 @@ SUSPICIOUS_HOOK_CMD_RE = re.compile(
     re.I,
 )
 MAKEFILE_SHELL_DANGEROUS_RE = re.compile(
-    r"\$\(\s*shell\s+[^\)]{0,200}(?:curl\s|wget\s|powershell|pwsh|base64|python[3]?\s+-c|node\s+-e|/dev/tcp|http://|https://)",
-    re.I,
+    r"(?:\$[\(\{]\s*shell\s+[^\)\}]{0,200}|^\s*[A-Za-z0-9_.-]+\s*!=\s*[^\r\n]{0,200})(?:curl\s|wget\s|powershell|pwsh|base64|python[3]?\s+-c|node\s+-e|/dev/tcp|http://|https://)",
+    re.I | re.M,
 )
 
 CRITICAL_ENV_OVERRIDE_KEYS = frozenset(

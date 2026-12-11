@@ -497,12 +497,17 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 with zipfile.ZipFile(zp, "r") as zf:
                     if "SKILL.md" in zf.namelist():
-                        zfm, _ = parse_frontmatter(zf.read("SKILL.md").decode("utf-8"))
-                        zname = zfm.get("name", "")
-                        for sd in skill_dirs:
-                            if sd.name == zname:
-                                match_dir = sd
-                                break
+                        zinfo = zf.getinfo("SKILL.md")
+                        if zinfo.file_size <= MAX_ZIP_ENTRY_BYTES:
+                            with zf.open(zinfo, "r") as fh:
+                                raw_sm = fh.read(MAX_ZIP_ENTRY_BYTES + 1)
+                            if len(raw_sm) <= MAX_ZIP_ENTRY_BYTES:
+                                zfm, _ = parse_frontmatter(raw_sm.decode("utf-8"))
+                                zname = zfm.get("name", "")
+                                for sd in skill_dirs:
+                                    if sd.name == zname:
+                                        match_dir = sd
+                                        break
             except Exception:
                 pass
             if match_dir is None:

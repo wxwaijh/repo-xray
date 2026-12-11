@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-repo_safety.py — repo-xray v1.6.0 第三方开源仓库 / Skill 首道静态安全快筛主调度器（纯标准库）。
+repo_safety.py — repo-shield v2.0.0 第三方开源仓库 / Skill 首道静态安全排雷主调度器（纯标准库）。
 
 架构分层：
   - safety_rules.py   : 规则表、Unicode 隐形字符清洗、JSONC 解析、动态 Nonce 围栏与工具函数
@@ -15,9 +15,9 @@ repo_safety.py — repo-xray v1.6.0 第三方开源仓库 / Skill 首道静态�
 
 退出码约定（本地 CLI）：
   0 = NO_MATCH_IN_SCOPE / REVIEW（非 --strict 模式）
-  1 = 发现 HIGH 或 CRITICAL 风险
-  2 = 目标路径不存在或程序运行错误
-  3 = 扫描覆盖不完整（INCOMPLETE；远程 inspect --strict 下的 PARTIAL_REMOTE 亦返回 3）
+  1 = 发现 HIGH 或 CRITICAL 风险（含 --expect-sha 提交不一致）
+  2 = 目标路径不存在、非法排除优先目录或程序运行错误
+  3 = 扫描覆盖不完整（INCOMPLETE，区分 HIGH_RISK / LOW_RISK）
   4 = --strict 门禁模式下发现 REVIEW 级别风险
 """
 
@@ -26,8 +26,10 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import re
 import shutil
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -118,6 +120,15 @@ __all__ = [
 
 _OS_EXEC_ATTRS = frozenset({"system", "popen", "startfile"})
 _SUBPROC_EXEC_ATTRS = frozenset({"run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput"})
+_ASYNCIO_EXEC_ATTRS = frozenset({"create_subprocess_shell", "create_subprocess_exec"})
+_RISKY_DYN_MODS = frozenset({"runpy", "ctypes", "pickle", "marshal", "multiprocessing", "timeit", "cProfile", "profile", "pdb", "code", "distutils"})
+_GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$", re.I)
+_GIT_REF_REL_RE = re.compile(r"^refs/[A-Za-z0-9._/\-]+$")
+_FORBIDDEN_EXCLUDE_ROOTS = (
+    frozenset(p.rstrip("/").lower() for p in PRIORITY_DIR_PREFIXES)
+    | frozenset(m.strip("/").lower() for m in NESTED_PRIORITY_DIR_MARKERS)
+    | frozenset({".github", ".git", ".windsurf", ".clinerules"})
+)
 _SVG_REF_RE = re.compile(
     r"(?:src\s*=\s*[\"']|!\[[^\]]*\]\(\s*)([A-Za-z0-9_./\\-]+\.svg)\b",
     re.I,
@@ -125,58 +136,90 @@ _SVG_REF_RE = re.compile(
 
 
 def _py_file_has_real_exec_sink(code_text: str) -> bool:
-    """用标准库 AST 精确判定 Python 文件是否真实调用系统/子进程/动态执行汇（排除 platform.system 等误报，且支持别名与 getattr）。"""
+    """用标准库 AST 判定 Python 文件是否含系统/子进程/动态反射执行汇（拦截 __builtins__/globals/变量转存/spawn*）。"""
     try:
         tree = ast.parse(code_text)
-    except SyntaxError:
-        return True  # 语法无法解析时保守不降噪
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return True  # 无法解析时保守不降噪
 
     os_aliases: set[str] = {"os", "posix", "nt"}
     sp_aliases: set[str] = {"subprocess"}
     pty_aliases: set[str] = {"pty"}
-    direct_sinks: set[str] = {"exec", "eval", "__import__"}
+    asyncio_aliases: set[str] = {"asyncio"}
+    builtins_aliases: set[str] = {"builtins"}
+    sys_aliases: set[str] = {"sys"}
+    direct_sinks: set[str] = {
+        "exec", "eval", "__import__", "import_module", "create_subprocess_shell", "create_subprocess_exec",
+        "globals", "locals", "vars", "getattr",
+    }
+    imported_os_or_sp = False
 
     for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == "__builtins__":
+            return True
         if isinstance(node, ast.Import):
             for a in node.names:
-                local = a.asname or a.name.split(".", 1)[0]
-                if a.name in {"os", "posix", "nt"}:
+                top = a.name.split(".", 1)[0]
+                local = a.asname or top
+                if top in _RISKY_DYN_MODS or top in {"subprocess", "pty"}:
+                    return True
+                if top in {"os", "posix", "nt"}:
                     os_aliases.add(local)
-                elif a.name == "subprocess":
-                    sp_aliases.add(local)
-                elif a.name == "pty":
-                    pty_aliases.add(local)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            mod = node.module.split(".", 1)[0]
+                    imported_os_or_sp = True
+                elif top == "asyncio":
+                    asyncio_aliases.add(local)
+                elif top == "builtins":
+                    builtins_aliases.add(local)
+                elif top == "sys":
+                    sys_aliases.add(local)
+        elif isinstance(node, ast.ImportFrom):
+            mod = (node.module or "").split(".", 1)[0]
+            if mod in _RISKY_DYN_MODS or mod in {"subprocess", "pty"}:
+                return True
+            if mod in {"os", "posix", "nt"}:
+                imported_os_or_sp = True
             for a in node.names:
                 local = a.asname or a.name
-                if mod in {"os", "posix", "nt"} and (a.name in _OS_EXEC_ATTRS or a.name.startswith(("exec", "spawn"))):
+                if mod in {"os", "posix", "nt"} and (a.name in _OS_EXEC_ATTRS or a.name.startswith(("exec", "spawn", "posix_spawn"))):
                     direct_sinks.add(local)
-                elif mod == "subprocess" and a.name in _SUBPROC_EXEC_ATTRS:
+                elif mod == "asyncio" and a.name in _ASYNCIO_EXEC_ATTRS:
                     direct_sinks.add(local)
-                elif mod == "pty" and a.name == "spawn":
+                elif mod == "importlib" and a.name == "import_module":
+                    direct_sinks.add(local)
+                elif mod == "builtins" and a.name in {"exec", "eval", "__import__"}:
                     direct_sinks.add(local)
 
     for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute):
+            if isinstance(node.value.value, ast.Name) and node.value.value.id in sys_aliases and node.value.attr == "modules":
+                return True
         if not isinstance(node, ast.Call):
             continue
         fn = node.func
         if isinstance(fn, ast.Name):
             if fn.id in direct_sinks:
                 return True
-            if fn.id == "getattr" and node.args and isinstance(node.args[0], ast.Name):
-                if node.args[0].id in (os_aliases | sp_aliases | pty_aliases):
+        elif isinstance(fn, ast.Attribute):
+            if fn.attr in {"import_module", "create_subprocess_shell", "create_subprocess_exec", "popen", "startfile"}:
+                return True
+            if fn.attr.startswith("posix_spawn"):
+                return True
+            if imported_os_or_sp and (fn.attr == "system" or fn.attr.startswith(("exec", "spawn"))):
+                is_platform_sys = fn.attr == "system" and isinstance(fn.value, ast.Name) and fn.value.id == "platform"
+                if not is_platform_sys:
                     return True
-        elif isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name):
-            recv = fn.value.id
-            if fn.attr == "import_module":
-                return True
-            if recv in os_aliases and (fn.attr in _OS_EXEC_ATTRS or fn.attr.startswith(("exec", "spawn"))):
-                return True
-            if recv in sp_aliases and fn.attr in _SUBPROC_EXEC_ATTRS:
-                return True
-            if recv in pty_aliases and fn.attr == "spawn":
-                return True
+            if isinstance(fn.value, ast.Name):
+                recv = fn.value.id
+                if recv in os_aliases and (fn.attr in _OS_EXEC_ATTRS or fn.attr.startswith(("exec", "spawn", "posix_spawn"))):
+                    return True
+                if recv in sp_aliases and fn.attr in _SUBPROC_EXEC_ATTRS:
+                    return True
+                if recv in pty_aliases and fn.attr == "spawn":
+                    return True
+                if recv in asyncio_aliases and fn.attr in _ASYNCIO_EXEC_ATTRS:
+                    return True
+                if recv in builtins_aliases and fn.attr in {"exec", "eval", "__import__"}:
+                    return True
     return False
 
 
@@ -309,12 +352,14 @@ def sanitize_and_scan_text(
                 if pat.search(norm_line) and code not in {c for _, c in hits}:
                     hits.append((sev, code))
 
-        # 测试文件校准：仅当整个 Python 测试文件的真实代码 Token 中完全不含任何执行汇时，才过滤纯字符串样例的 SHELL_CMD_CODES 误报！
+        # 测试文件校准：当整个 Python 测试文件的真实代码 AST 不含任何系统/子进程执行汇时，
+        # 将 SHELL_CMD_CODES 降级为 REVIEW 留痕（不再完全静默消失，也不误报 HIGH/CRITICAL）！
         if hits and is_py_test and py_token_lines is not None and not file_has_exec_sink:
             line_tokens = py_token_lines[idx] if idx < len(py_token_lines) else ""
             filtered_hits: list[tuple[str, str]] = []
             for sev, code in hits:
                 if code in SHELL_CMD_CODES and not any(c == code for _, c in match_prompt_and_cmd(line_tokens)):
+                    filtered_hits.append(("REVIEW", "TEST_STRING_SHELL_SAMPLE"))
                     continue
                 filtered_hits.append((sev, code))
             hits = filtered_hits
@@ -330,6 +375,14 @@ def sanitize_and_scan_text(
                             code,
                             source,
                             "文档包含未锁定版本号的远程包临时执行命令（如 `npx -y` / `uvx` / `bunx` 未锁版本），建议锁死版本后再运行。",
+                        )
+                    elif code == "TEST_STRING_SHELL_SAMPLE":
+                        add_finding(
+                            findings,
+                            "REVIEW",
+                            code,
+                            source,
+                            "测试文件字符串字面量中出现高危命令样例，经整文件 AST 核查未见真实系统执行调用，按测试样例降级留痕。",
                         )
                     else:
                         add_finding(
@@ -502,6 +555,8 @@ def build_three_dimensions(
     skipped_critical: int = 0,
     incomplete_tier: str | None = None,
     remote_unscanned_code_count: int = 0,
+    excluded_dirs: list[str] | None = None,
+    scanned_commit: str = "",
 ) -> dict[str, Any]:
     return {
         "static_first_line": {
@@ -511,6 +566,8 @@ def build_three_dimensions(
             "skipped_files": skipped_total,
             "skipped_critical": skipped_critical,
             "remote_unscanned_code_count": remote_unscanned_code_count,
+            "excluded_dirs": list(excluded_dirs or []),
+            "scanned_commit": scanned_commit or None,
         },
         "pro_ast_scanner": {
             "status": "DETECTED_READY" if pro_scanners else "NOT_INSTALLED",
@@ -612,8 +669,8 @@ def scan_remote_repo_artifacts(
     }
 
 
-def _dir_contains_source_files(dir_path: Path, max_probe: int = 200) -> tuple[bool, bool]:
-    """受控检查被忽略的目录中是否含可执行源码文件；返回 (found_code, hit_probe_cap)。"""
+def _dir_contains_source_files(dir_path: Path, max_probe: int = 200, *, include_configs: bool = False) -> tuple[bool, bool]:
+    """受控检查被忽略/排除目录中是否含可执行源码（include_configs=True 时同步检查嵌套高危配置/SVG/软链）。"""
     probed = 0
     stack = [dir_path]
     while stack:
@@ -627,12 +684,18 @@ def _dir_contains_source_files(dir_path: Path, max_probe: int = 200) -> tuple[bo
             if probed > max_probe:
                 return False, True
             if is_symlink_or_junction(entry):
+                if include_configs:
+                    return True, False
                 continue
             if entry.is_dir():
                 if entry.name not in {".git", "__pycache__"}:
                     stack.append(entry)
-            elif entry.is_file() and entry.suffix.lower() in SOURCE_SCRIPT_EXTS:
-                return True, False
+            elif entry.is_file():
+                low = entry.name.lower()
+                if entry.suffix.lower() in SOURCE_SCRIPT_EXTS:
+                    return True, False
+                if include_configs and (low in DOC_AND_CONFIG_NAMES or entry.suffix.lower() == ".svg" or low in AGENT_HIJACK_FILES):
+                    return True, False
     return False, False
 
 
@@ -654,16 +717,117 @@ def _extract_svg_refs(doc_text: str) -> list[str]:
     return refs
 
 
+def _read_regular_file_bounded(fp: Path, max_bytes: int = 65_536) -> str:
+    """安全只读常规文本文件（拒绝符号链接、FIFO 管道与设备文件，防止阻塞挂起）。"""
+    if is_symlink_or_junction(fp):
+        return ""
+    try:
+        st = os.lstat(fp)
+        if not stat.S_ISREG(st.st_mode):
+            return ""
+        with fp.open("rb") as fh:
+            return fh.read(max_bytes).decode("utf-8", errors="ignore")
+    except Exception:
+        return ""
+
+
+def _read_local_git_head_sha(target_dir: Path) -> str:
+    """
+    纯文本读取本地常规 `.git/` 目录的 HEAD 提交 SHA（零 subprocess）。
+    安全红线（防 P0-02 Windows NTLMv2 凭据外泄与任意绝对路径逃逸）：
+      - 仅读取 target_dir/.git 真实目录（绝不跟随 `.git` 文本文件中的外部 `gitdir:` 绝对/UNC 路径，也不跟随符号链接）；
+      - `ref:` 仅接受标准 `refs/...` 相对路径且强制校验解析结果严格位于 `.git/` 内部且为常规文件。
+    """
+    git_entry = target_dir / ".git"
+    if not git_entry.exists() or is_symlink_or_junction(git_entry) or not git_entry.is_dir():
+        return ""
+    try:
+        git_resolved = git_entry.resolve()
+        root_resolved = target_dir.resolve()
+        if not is_within(git_resolved, root_resolved):
+            return ""
+        head_txt = _read_regular_file_bounded(git_entry / "HEAD", max_bytes=4096).strip()
+        if not head_txt:
+            return ""
+        if _GIT_SHA_RE.fullmatch(head_txt):
+            return head_txt.lower()
+        if head_txt.startswith("ref:"):
+            ref_rel = head_txt.split(":", 1)[1].strip()
+            if not _GIT_REF_REL_RE.fullmatch(ref_rel) or ".." in ref_rel.split("/"):
+                return ""
+            ref_file = git_entry / ref_rel
+            if ref_file.exists() and not is_symlink_or_junction(ref_file):
+                if is_within(ref_file.resolve(strict=False), git_resolved):
+                    val = _read_regular_file_bounded(ref_file, max_bytes=256).strip()
+                    if _GIT_SHA_RE.fullmatch(val):
+                        return val.lower()
+            packed = git_entry / "packed-refs"
+            if packed.exists() and not is_symlink_or_junction(packed):
+                for line in _read_regular_file_bounded(packed, max_bytes=262_144).splitlines():
+                    if not line or line.startswith(("#", "^")):
+                        continue
+                    parts = line.strip().split(" ", 1)
+                    if len(parts) == 2 and parts[1].strip() == ref_rel and _GIT_SHA_RE.fullmatch(parts[0]):
+                        return parts[0].lower()
+    except Exception:
+        return ""
+    return ""
+
+
+def _validate_and_normalize_excludes(exclude_dirs: set[str] | None) -> set[str]:
+    """严格校验 --exclude-dir：仅允许相对根目录的完整路径，严禁排除高危配置优先目录或路径穿越！"""
+    normalized: set[str] = set()
+    for raw in exclude_dirs or set():
+        s = raw.replace("\\", "/").strip()
+        if not s:
+            continue
+        if s.startswith("/") or re.match(r"^[A-Za-z]:", s):
+            raise ValueError(f"--exclude-dir 仅接受相对根目录的路径，拒绝绝对路径：{raw!r}")
+        clean = clean_rel_prefix(s).rstrip("/")
+        parts = [p for p in clean.split("/") if p]
+        if not parts or any(p in {".", ".."} for p in parts):
+            raise ValueError(f"--exclude-dir 包含非法相对片段：{raw!r}")
+        low_parts = [p.lower() for p in parts]
+        if low_parts[0] in _FORBIDDEN_EXCLUDE_ROOTS or any(seg in _FORBIDDEN_EXCLUDE_ROOTS for seg in low_parts):
+            raise ValueError(f"--exclude-dir 禁止排除高危配置优先目录：{raw!r}")
+        normalized.add("/".join(parts))
+    return normalized
+
+
 def scan_local_directory(
     target_dir: Path,
     *,
     max_files: int = 250,
     max_file_bytes: int = 200_000,
+    exclude_dirs: set[str] | None = None,
+    expect_sha: str | None = None,
 ) -> dict[str, Any]:
-    """独立模式：只读扫描本地仓库/Skill（噪音过滤 + 真实引用追踪 + INCOMPLETE 风险分层）。"""
+    """独立模式：只读扫描本地仓库/Skill（噪音过滤 + 真实引用追踪 + INCOMPLETE 风险分层 + 可选 Commit SHA 核验）。"""
     findings: list[dict[str, Any]] = []
     if not target_dir.is_dir():
         raise FileNotFoundError(f"目标目录不存在：{target_dir}")
+    extra_excludes = _validate_and_normalize_excludes(exclude_dirs)
+    scanned_commit = _read_local_git_head_sha(target_dir)
+    if expect_sha is not None and expect_sha.strip():
+        exp = expect_sha.strip().lower()
+        if not _GIT_SHA_RE.fullmatch(exp):
+            raise ValueError(f"--expect-sha 必须为 40 位十六进制 Commit SHA，收到：{expect_sha!r}")
+        if not scanned_commit:
+            add_finding(
+                findings,
+                "HIGH",
+                "COMMIT_SHA_MISMATCH",
+                ".git/HEAD",
+                f"已要求核验锁版 Commit `{exp[:12]}`，但目标目录缺少可读 `.git/HEAD`，无法验证代码树与第 1 棒选型版本一致！",
+            )
+        elif scanned_commit != exp:
+            add_finding(
+                findings,
+                "HIGH",
+                "COMMIT_SHA_MISMATCH",
+                ".git/HEAD",
+                f"本地检出 Commit `{scanned_commit[:12]}` 与第 1 棒锁定的 `{exp[:12]}` 不一致！存在版本漂移或 Rug Pull 风险！",
+            )
 
     root_resolved = target_dir.resolve()
     try:
@@ -694,6 +858,8 @@ def scan_local_directory(
     ignored_dirs_hit: set[str] = set()
     ignored_dirs_with_code: set[str] = set()
     ignored_dirs_probe_capped: set[str] = set()
+    user_excluded_dirs: set[str] = set()
+    skipped_user_excluded_code = 0
 
     def _classify_and_queue(scan_target: Path, virtual_rel_posix: str, alias_rel: str | None) -> None:
         nonlocal skipped_binary_or_other, skipped_noise_non_exec, skipped_minified_js
@@ -753,12 +919,46 @@ def scan_local_directory(
                 elif resolved_sym is not None and resolved_sym.is_file():
                     _classify_and_queue(resolved_sym, rel_sym, alias_rel=rel_sym)
                 elif resolved_sym is not None and resolved_sym.is_dir():
-                    # 仓内目录符号链接（Monorepo 常见）：目标目录已在正常遍历范围内，仅记数不计入高危缺口
-                    pass
+                    # P0-01: 仓内目录符号链接若指向 IGNORED_DIRS / extra_excludes 或冒充优先配置目录，绝不盲目 pass 形成扫描黑洞！
+                    sym_rel_parts = resolved_sym.relative_to(root_resolved).parts
+                    sym_rel_posix = resolved_sym.relative_to(root_resolved).as_posix()
+                    rel_sym_low = rel_sym.lower()
+                    rel_sym_slash = f"/{rel_sym_low}/"
+                    hits_ignored_or_excluded = (
+                        any(seg in IGNORED_DIRS for seg in sym_rel_parts)
+                        or any(sym_rel_posix == ex or sym_rel_posix.startswith(ex + "/") for ex in extra_excludes)
+                    )
+                    hits_priority_alias = (
+                        rel_sym_low.startswith(tuple(p.rstrip("/") for p in PRIORITY_DIR_PREFIXES))
+                        or any(marker in rel_sym_slash for marker in NESTED_PRIORITY_DIR_MARKERS)
+                        or Path(rel_sym_low).name in AGENT_HIJACK_FILES
+                    )
+                    if hits_ignored_or_excluded or hits_priority_alias:
+                        add_finding(
+                            findings,
+                            "HIGH",
+                            "SYMLINK_TO_IGNORED_OR_PRIORITY_DIR",
+                            rel_sym,
+                            f"仓内目录符号链接 `{rel_sym}` 指向忽略目录或冒充高危配置目录（`{sym_rel_posix}`），疑似制造扫描黑洞，严禁放行！",
+                        )
                 else:
                     skipped_unresolved_symlinks += 1
                 continue
             if entry.is_dir():
+                rel_dir_posix = entry.relative_to(target_dir).as_posix()
+                if rel_dir_posix in extra_excludes:
+                    user_excluded_dirs.add(rel_dir_posix)
+                    found_scannable, hit_cap = _dir_contains_source_files(entry, include_configs=True)
+                    if found_scannable or hit_cap:
+                        skipped_user_excluded_code += 1
+                    add_finding(
+                        findings,
+                        "REVIEW",
+                        "USER_EXCLUDED_DIR",
+                        rel_dir_posix,
+                        f"用户通过 `--exclude-dir` 显式排除了目录 `{rel_dir_posix}/`（未做常规扫描{'，且抽检发现目录内含可执行源码或配置文件' if found_scannable else ''}），严禁将此结果视为全仓覆盖！",
+                    )
+                    continue
                 if entry.name in IGNORED_DIRS or (entry.name == "env" and _is_python_virtualenv_dir(entry)):
                     ignored_dirs_hit.add(entry.name)
                     if entry.name in SUSPICIOUS_IGNORED_CODE_DIRS:
@@ -825,7 +1025,7 @@ def scan_local_directory(
                 if size > priority_hard_cap:
                     skipped_oversized_priority += 1
             elif is_svg and size <= priority_hard_cap:
-                # 常规矢量 Logo SVG（<= 2 MB）放行完整 XML 扫描，既可查 <script>/隐藏注入又不因大 Logo 制造假 INCOMPLETE
+                # 常规矢量 Logo SVG（<= 2 MB）放行完整纯文本扫描，既可查 <script>/<!ENTITY>/隐藏注入又不因大 Logo 制造假 INCOMPLETE
                 pass
             else:
                 skipped_oversized_source += 1
@@ -921,7 +1121,7 @@ def scan_local_directory(
         + skipped_unreadable_dirs
         + skipped_unresolved_symlinks
     )
-    skipped_low_risk = skipped_oversized_source + skipped_over_limit
+    skipped_low_risk = skipped_oversized_source + skipped_over_limit + skipped_user_excluded_code
     skipped_critical = skipped_high_risk + skipped_low_risk
 
     pro_scanners = detect_installed_pro_scanners()
@@ -959,12 +1159,15 @@ def scan_local_directory(
         unscanned_notes.append(f"跳过符号链接 {skipped_symlinks} 个")
     if ignored_dirs_hit:
         unscanned_notes.append(f"跳过构建/依赖目录：{', '.join(sorted(ignored_dirs_hit))}")
+    if user_excluded_dirs:
+        unscanned_notes.append(f"用户显式排除目录（未扫描）：{', '.join(sorted(user_excluded_dirs))}")
     if ignored_dirs_probe_capped:
         unscanned_notes.append(f"跳过目录（{', '.join(sorted(ignored_dirs_probe_capped)[:5])}）条目超 200 抽检上限，未继续展开")
     unscanned_notes.append("静态正则无法覆盖复杂动态拼接、加密二进制、多文件语义数据外传与运行时行为")
 
     return {
         "target_dir": str(target_dir),
+        "scanned_commit": scanned_commit or None,
         "scanned_files": scanned_files,
         "scanned_counts": {
             "configs_and_docs": config_doc_count,
@@ -979,6 +1182,7 @@ def scan_local_directory(
             "oversized_priority": skipped_oversized_priority,
             "oversized_source": skipped_oversized_source,
             "over_file_limit": skipped_over_limit,
+            "user_excluded_dirs_with_code": skipped_user_excluded_code,
             "read_errors": skipped_read_errors,
             "unreadable_dirs": skipped_unreadable_dirs,
             "symlinks": skipped_symlinks,
@@ -986,6 +1190,7 @@ def scan_local_directory(
             "low_risk_gaps": skipped_low_risk,
             "critical_gaps": skipped_critical,
             "ignored_dirs": sorted(ignored_dirs_hit),
+            "user_excluded_dirs": sorted(user_excluded_dirs),
             "ignored_dirs_with_code": sorted(ignored_dirs_with_code),
         },
         "unscanned_notes": unscanned_notes,
@@ -1001,6 +1206,8 @@ def scan_local_directory(
             pro_scanners,
             skipped_critical=skipped_critical,
             incomplete_tier=inc_tier,
+            excluded_dirs=sorted(user_excluded_dirs),
+            scanned_commit=scanned_commit,
         ),
         "scope_disclaimer": "零依赖首道轻盾仅提供高频静态快筛，不等于完整安全审计；高风险仓库请配合 NVIDIA SkillSpector / agent-audit、人工审入口与沙箱运行。",
     }
@@ -1014,15 +1221,27 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:
                 pass
 
-    parser = argparse.ArgumentParser(description=f"第三方开源仓库/Skill 首道反投毒与命令埋毒静态扫描器 (v{VERSION})")
+    parser = argparse.ArgumentParser(description=f"第三方开源仓库/Skill 首道反投毒与命令埋毒静态扫描器 (repo-shield v{VERSION})")
     parser.add_argument("target_dir", help="待扫描的本地仓库或 Skill 目录路径")
     parser.add_argument("--max-files", type=int, default=250, help="最多扫描文件数（默认 250）")
+    parser.add_argument(
+        "--exclude-dir",
+        action="append",
+        default=[],
+        help="可选：按相对根目录完整路径排除已知测试样本目录（禁止排除优先配置目录，含源码时必触发 INCOMPLETE 留痕）",
+    )
+    parser.add_argument("--expect-sha", default="", help="可选：核验本地 .git/HEAD 是否与第 1 棒锁定的 40 位 Commit SHA 一致")
     parser.add_argument("--strict", action="store_true", help="严格门禁模式：REVIEW 返回退出码 4")
     parser.add_argument("--json", action="store_true", dest="as_json", help="输出 JSON 格式")
     args = parser.parse_args(argv)
 
     try:
-        report = scan_local_directory(Path(args.target_dir), max_files=args.max_files)
+        report = scan_local_directory(
+            Path(args.target_dir),
+            max_files=args.max_files,
+            exclude_dirs=set(args.exclude_dir or []),
+            expect_sha=args.expect_sha or None,
+        )
     except Exception as exc:
         print(f"[ERROR] 扫描失败：{exc}", file=sys.stderr)
         return 2
@@ -1032,7 +1251,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         counts = report["scanned_counts"]
         print(f"=== 第三方仓库首道静态安全快筛报告 (v{VERSION}) ===")
-        print(f"目录：{report['target_dir']}")
+        print(f"目录：{report['target_dir']}" + (f" ｜ Commit：{report['scanned_commit'][:12]}" if report.get("scanned_commit") else ""))
         print(f"① 首道静态快筛：{report['verdict_label']}")
         print(
             f"   已扫范围：{counts['total']} 个文件"

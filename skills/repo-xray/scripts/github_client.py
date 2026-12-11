@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-github_client.py — repo-xray v1.6.0 GitHub 只读 HTTP 客户端、私有缓存与递归目录树拉取器（纯标准库）。
+github_client.py — repo-xray v2.0.0 GitHub 只读 HTTP 客户端、私有缓存（带自动 FIFO 容量 GC）与递归目录树拉取器（纯标准库）。
 
 安全保证：
   - 零第三方依赖，零 subprocess 调用，仅向 api.github.com / raw.githubusercontent.com 发只读 GET；
   - 跨主机或 HTTPS->HTTP 协议降级重定向自动剥离 Authorization 头；
-  - 每用户私有缓存目录（POSIX 0700 + O_NOFOLLOW + 原子替换）；带 Token 时禁止缓存 /contents 与源码内容；
+  - 每用户私有缓存目录（POSIX 0700 + O_NOFOLLOW + 原子替换 + 自动按写入时间 FIFO/过期 GC）；只要携带 GITHUB_TOKEN 一律全面禁用磁盘缓存，防止企业私有仓元数据/Tag/源码落盘；
   - 使用 Git Trees `?recursive=1` 将整仓骨架压缩到 1 次 REST API 调用，遇 `truncated: true` 严格显式告警。
 """
 
@@ -25,7 +25,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from safety_rules import VERSION
+from xray_guard import VERSION
 
 GITHUB_API_BASE = "https://api.github.com"
 RAW_GITHUB_BASE = "https://raw.githubusercontent.com"
@@ -33,6 +33,9 @@ USER_AGENT = f"repo-xray/{VERSION}"
 DEFAULT_CACHE_TTL_SEC = 600
 MAX_RAW_BYTES = 250_000
 MAX_API_JSON_BYTES = 5_000_000
+MAX_CACHE_FILES = 200
+MAX_CACHE_TOTAL_BYTES = 15_000_000
+CACHE_MAX_AGE_GC_SEC = 86_400
 
 OWNER_REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$")
 COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$", re.I)
@@ -135,26 +138,80 @@ def read_cache(cache_key: str, ttl_sec: int, *, cdir: Path | None = None) -> dic
         fd = os.open(str(path), flags)
     except OSError:
         return None
+    fd_owned = True
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            os.close(fd)
             return None
         age = dt.datetime.now(dt.timezone.utc).timestamp() - st.st_mtime
         if age > ttl_sec:
-            os.close(fd)
             return None
+        fd_owned = False
         with os.fdopen(fd, "r", encoding="utf-8") as fh:
             parsed = json.loads(fh.read())
         if not isinstance(parsed, dict):
             return None
         return parsed
     except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
         return None
+    finally:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def prune_cache_dir(
+    cdir: Path,
+    *,
+    max_files: int = MAX_CACHE_FILES,
+    max_total_bytes: int = MAX_CACHE_TOTAL_BYTES,
+    max_age_sec: int = CACHE_MAX_AGE_GC_SEC,
+) -> int:
+    """按过期时间与 LRU 容量上限自动清理私有缓存碎文件，防止长期高频探矿造成磁盘膨胀。"""
+    removed = 0
+    now_ts = dt.datetime.now(dt.timezone.utc).timestamp()
+    entries: list[tuple[float, int, Path]] = []
+    try:
+        for p in cdir.iterdir():
+            if p.is_symlink() or not p.name.endswith(".json"):
+                continue
+            try:
+                st = os.lstat(p)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if p.name.startswith(".tmp-"):
+                    # 清理进程异常崩溃遗留超过 1 小时的临时缓存文件
+                    if now_ts - st.st_mtime > 3600:
+                        p.unlink(missing_ok=True)
+                        removed += 1
+                    continue
+                if now_ts - st.st_mtime > max_age_sec:
+                    p.unlink(missing_ok=True)
+                    removed += 1
+                else:
+                    entries.append((st.st_mtime, st.st_size, p))
+            except OSError:
+                continue
+    except OSError:
+        return removed
+
+    total_bytes = sum(sz for _, sz, _ in entries)
+    if len(entries) > max_files or total_bytes > max_total_bytes:
+        entries.sort(key=lambda item: item[0])  # 最旧优先淘汰
+        remaining_count = len(entries)
+        for _, sz, p in entries:
+            if remaining_count <= max_files and total_bytes <= max_total_bytes:
+                break
+            try:
+                p.unlink(missing_ok=True)
+                removed += 1
+                remaining_count -= 1
+                total_bytes -= sz
+            except OSError:
+                continue
+    return removed
 
 
 def write_cache(cache_key: str, payload: dict[str, Any], ttl_sec: int, *, cdir: Path | None = None) -> None:
@@ -172,6 +229,7 @@ def write_cache(cache_key: str, payload: dict[str, Any], ttl_sec: int, *, cdir: 
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(payload, ensure_ascii=False))
         os.replace(tmp_name, str(target))
+        prune_cache_dir(cache_dir)
     except Exception:
         if tmp_name:
             try:
@@ -215,8 +273,8 @@ def github_get_json(
     accept: str = "application/vnd.github+json",
     allow_cache: bool = True,
 ) -> tuple[Any, dict[str, Any]]:
-    is_contents_url = "/contents" in urllib.parse.urlparse(url).path
-    effective_ttl = 0 if (not allow_cache or (token and is_contents_url)) else cache_ttl
+    # P0-03: 只要携带 GITHUB_TOKEN，全面禁用任何 API 响应落盘缓存（含 /search/repositories 与 /git/tags/），杜绝企业私有仓元数据泄露
+    effective_ttl = 0 if (not allow_cache or bool(token)) else cache_ttl
 
     scope = _token_cache_scope(token)
     cache_key = hashlib.sha256(f"{scope}|{accept}|{url}".encode("utf-8")).hexdigest()[:32]
@@ -349,15 +407,19 @@ def fetch_decoded_content(
     except Exception:
         return "", False, "error", False
 
-    if isinstance(data, dict) and data.get("encoding") == "base64" and data.get("content"):
-        try:
-            raw = base64.b64decode(data["content"])
-        except Exception:
-            return "", bool(meta.get("from_cache")), "error", False
-        truncated = len(raw) > MAX_RAW_BYTES
-        if truncated:
-            raw = raw[:MAX_RAW_BYTES]
-        return raw.decode("utf-8", errors="replace"), bool(meta.get("from_cache")), "ok", truncated
+    if isinstance(data, dict):
+        if data.get("encoding") == "base64" and data.get("content"):
+            try:
+                raw = base64.b64decode(data["content"])
+            except Exception:
+                return "", bool(meta.get("from_cache")), "error", False
+            truncated = len(raw) > MAX_RAW_BYTES
+            if truncated:
+                raw = raw[:MAX_RAW_BYTES]
+            return raw.decode("utf-8", errors="replace"), bool(meta.get("from_cache")), "ok", truncated
+        # P0-02: 合法 0 字节空文件（如空 __init__.py）GitHub /contents 返回 size=0, content=""
+        if data.get("type") == "file" and int(data.get("size") or 0) == 0 and not data.get("content"):
+            return "", bool(meta.get("from_cache")), "ok", False
     return "", bool(meta.get("from_cache")), "error", False
 
 
@@ -366,7 +428,7 @@ def resolve_tag_commit_sha(owner_repo: str, tag_name: str, rest_get_fn: Any) -> 
     owner, repo = owner_repo.split("/", 1)
     q_owner = urllib.parse.quote(owner, safe="")
     q_repo = urllib.parse.quote(repo, safe="")
-    q_tag = urllib.parse.quote(tag_name, safe="")
+    q_tag = "/".join(urllib.parse.quote(seg, safe="") for seg in tag_name.split("/"))
     try:
         ref_obj = rest_get_fn(f"{GITHUB_API_BASE}/repos/{q_owner}/{q_repo}/git/ref/tags/{q_tag}", allow_cache=False)
         if not isinstance(ref_obj, dict):

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-scout_render.py — repo-xray v1.6.0 离线语义信号分析、清单解析与安全报告渲染器（纯标准库）。
+scout_render.py — repo-xray v2.0.0 离线选型信号分析、最小可剥离微闭包整理与报告渲染器（纯标准库）。
 
-职责：
-  - 协议分类、维护态分类、非轮子信号识别与字段级脱毒白名单；
-  - package.json / pyproject.toml / setup.py / Makefile / Justfile / go.mod / Cargo.toml 等清单解析；
-  - `analyze_inspection_payload`：纯离线确定性 X 光透视结构化分析；
-  - `render_search_markdown` / `render_inspect_markdown`：采用随机 12 位 Hex Nonce 围栏的安全报告渲染。
+职责边界（v2.0 架构瘦身）：
+  - 100% 聚焦开源轮子宽筛（search）、横向对比（compare）、Commit SHA 锁版 X 光透视（inspect）
+    与全仓最小可剥离微闭包蓝图（extract）；
+  - 仅依托 `xray_guard.py` 最小自保壳防止外部仓库元数据/README 提示词注入反杀，并客观标注配置存在性线索；
+  - 所有报告均附带强顺序第 2 棒 `repo-shield` 排雷准入闸门提醒（绝不把选型完成冒充安全绿灯）。
 """
 
 from __future__ import annotations
@@ -18,18 +18,26 @@ from pathlib import Path
 from typing import Any
 
 import code_coupling
-import repo_safety
+import xray_guard
 from github_client import COMMIT_SHA_RE
-from safety_rules import (
-    IGNORED_DIRS,
+from xray_guard import (
+    IGNORED_CACHE_DIRS,
+    NOTABLE_CONFIG_MARKERS,
+    SAFE_PATH_RE,
     SOURCE_SCRIPT_EXTS,
     VERSION,
     clean_rel_prefix,
     is_noise_non_exec_file,
+    make_dynamic_fence_pair,
+    neutralize_markdown_fences,
+    safe_cli_arg,
+    sanitize_inline_text,
+    sanitize_safe_name,
+    sanitize_untrusted_text,
+    sanitize_url,
 )
 
 MAX_REMOTE_ENTRY_SAMPLES = 2
-SAFE_NAME_RE = re.compile(r"^[\w.\-/@+: ]{1,100}$")
 
 PERMISSIVE_LICENSES = {
     "MIT",
@@ -72,6 +80,8 @@ ENTRY_FILE_RE = re.compile(
     r"^(?:index|main|cli|app|server|mod|lib|__init__)\.(?:py|js|mjs|cjs|ts|tsx|go|rs)$|^SKILL\.md$",
     re.I,
 )
+NPM_LIFECYCLE_HOOK_KEYS = ("preinstall", "install", "postinstall", "prepare", "prepack")
+AGENT_DOC_NAMES = frozenset({"skill.md", "claude.md", "agents.md", "gemini.md", ".cursorrules", ".windsurfrules", ".clinerules"})
 
 
 def parse_iso_utc(value: str | None) -> dt.datetime | None:
@@ -108,7 +118,7 @@ def classify_license(license_obj: Any) -> tuple[str, str]:
 
 
 def classify_maintenance(days_since_push: int, stars: int, archived: bool, disabled: bool) -> tuple[str, bool]:
-    """返回 (中文维护态标签, 是否硬淘汰)。仅 disabled 硬淘汰；低星长期未动仓降权保留不误杀完结小库！"""
+    """返回 (中文维护态标签, 是否硬淘汰)。仅 disabled 硬淘汰；低星长期未动仓降权保留不误杀完结小库。"""
     if disabled:
         return "⛔ 已禁用(disabled)", True
     if archived:
@@ -141,54 +151,6 @@ def detect_non_wheel_signals(repo: dict[str, Any]) -> list[str]:
     return [s for s in signals if not (s in seen or seen.add(s))]
 
 
-def _sanitize_inline_text(val: str, field_name: str, findings: list[dict[str, Any]], *, max_len: int = 240) -> str:
-    if not val:
-        return ""
-    cleaned = repo_safety.sanitize_and_scan_text(str(val), field_name, findings)
-    cleaned = repo_safety.escape_untrusted_fence_markers(cleaned)
-    cleaned = re.sub(r"[\r\n\t]+", " ", cleaned).replace("`", "'").strip()
-    return cleaned[:max_len]
-
-
-def _sanitize_safe_name(val: str, field_name: str, findings: list[dict[str, Any]]) -> str:
-    raw = str(val or "")
-    if not raw:
-        return ""
-    local_findings: list[dict[str, Any]] = []
-    cleaned = repo_safety.sanitize_and_scan_text(raw, field_name, local_findings)
-    findings.extend(local_findings)
-    has_bad_finding = any(f["severity"] in {"HIGH", "CRITICAL"} for f in local_findings)
-    if has_bad_finding or "```" in raw or "\n" in raw or "\r" in raw or not SAFE_NAME_RE.fullmatch(cleaned):
-        findings.append(
-            {
-                "severity": "HIGH",
-                "code": "SUSPICIOUS_FIELD_INJECTION",
-                "source": field_name,
-                "message": f"仓库元数据/路径字段 `{field_name}` 包含异常控制符、换行、代码围栏或可疑注入字符，已强制屏蔽原名！",
-            }
-        )
-        return "<可疑名称已屏蔽>"
-    return cleaned
-
-
-def _sanitize_homepage(val: str, findings: list[dict[str, Any]]) -> str:
-    raw = str(val or "").strip()
-    if not raw:
-        return ""
-    cleaned = _sanitize_inline_text(raw, "repo.homepage", findings, max_len=200)
-    if not re.match(r"^https?://[^\s<>\"'`]+$", cleaned, re.I):
-        findings.append(
-            {
-                "severity": "REVIEW",
-                "code": "SUSPICIOUS_HOMEPAGE_URL",
-                "source": "repo.homepage",
-                "message": "仓库 homepage 字段不符合标准 HTTP(S) URL 格式或含可疑文本，已屏蔽显示。",
-            }
-        )
-        return "<非标准主页链接已屏蔽>"
-    return cleaned
-
-
 def evaluate_search_repo(repo: dict[str, Any], now_utc: dt.datetime, matched_queries: list[str]) -> dict[str, Any]:
     archived = bool(repo.get("archived", False))
     disabled = bool(repo.get("disabled", False))
@@ -204,20 +166,15 @@ def evaluate_search_repo(repo: dict[str, Any], now_utc: dt.datetime, matched_que
     maint_tag, hard_reject = classify_maintenance(days_since_push, stars, archived, disabled)
     non_wheel_signals = detect_non_wheel_signals(repo)
 
-    desc_findings: list[dict[str, Any]] = []
-    safe_full_name = _sanitize_safe_name(str(repo.get("full_name") or ""), "search.full_name", desc_findings)
-    raw_url = str(repo.get("html_url") or "").strip()
-    if raw_url and re.match(r"^https://github\.com/[^\s<>\"'`]+$", raw_url, re.I):
-        safe_html_url = raw_url
-    elif raw_url:
-        safe_html_url = _sanitize_homepage(raw_url, desc_findings)
-    else:
-        safe_html_url = ""
-    safe_desc = _sanitize_inline_text(str(repo.get("description") or "").strip(), "search.description", desc_findings, max_len=300)
-    safe_lang = _sanitize_safe_name(str(repo.get("language") or "未知"), "search.language", desc_findings) or "未知"
-    safe_topics = [_sanitize_safe_name(str(t), "search.topic", desc_findings) for t in list(repo.get("topics") or [])[:8]]
-    if desc_findings:
-        non_wheel_signals.append("🚨 简介或元数据命中疑似提示词注入/异常字符，已脱毒！")
+    alerts: list[str] = []
+    format_notes: list[str] = []
+    safe_full_name = sanitize_safe_name(str(repo.get("full_name") or ""), "search.full_name", alerts, format_notes=format_notes)
+    safe_html_url = sanitize_url(str(repo.get("html_url") or ""), "search.html_url", alerts, require_github=True, format_notes=format_notes)
+    safe_desc = sanitize_inline_text(str(repo.get("description") or "").strip(), "search.description", alerts, max_len=300)
+    safe_lang = sanitize_safe_name(str(repo.get("language") or "未知"), "search.language", alerts, allow_language=True, format_notes=format_notes) or "未知"
+    safe_topics = [sanitize_safe_name(str(t), "search.topic", alerts, format_notes=format_notes) for t in list(repo.get("topics") or [])[:8]]
+    if alerts:
+        non_wheel_signals.append("🚨 简介或元数据命中疑似提示词注入/异常字符，已自保脱毒！")
 
     is_stale_low_star = (not archived) and (not disabled) and days_since_push > 365 and stars < 500
     if hard_reject or is_stale_low_star:
@@ -265,11 +222,11 @@ def _classify_workspace_patterns(patterns: list[str]) -> tuple[list[str], list[s
             unsupported.append(f"workspace({pat})")
             continue
         if len(parts) == 1:
-            if "*" in parts[0]:
+            if "*" in parts[0] or not SAFE_PATH_RE.fullmatch(parts[0]):
                 unsupported.append(f"workspace({pat})")
             elif parts[0] not in direct_pkgs:
                 direct_pkgs.append(parts[0])
-        elif len(parts) == 2 and parts[1] == "*" and "*" not in parts[0]:
+        elif len(parts) == 2 and parts[1] == "*" and "*" not in parts[0] and SAFE_PATH_RE.fullmatch(parts[0]):
             if parts[0] not in parents:
                 parents.append(parts[0])
         else:
@@ -309,8 +266,63 @@ def _extract_workspace_entries_from_pnpm(yaml_text: str) -> tuple[list[str], lis
     return _classify_workspace_patterns(patterns)
 
 
+def _extract_toml_string_array(section_body: str, key: str) -> list[str]:
+    """引号感知的括号平衡 TOML 字符串数组解析器（兼容 Python 3.10-3.13，支持 'uvicorn[standard]>=0.29' 嵌套方括号）。"""
+    m = re.search(rf"(?m)^\s*{re.escape(key)}\s*=\s*\[", section_body)
+    if not m:
+        return []
+    i = m.end()
+    n = len(section_body)
+    depth = 1
+    in_quote = ""
+    escaped = False
+    buf: list[str] = []
+    while i < n and depth > 0:
+        ch = section_body[i]
+        if in_quote:
+            buf.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\" and in_quote == '"':
+                escaped = True
+            elif ch == in_quote:
+                in_quote = ""
+        else:
+            if ch == "#":
+                while i < n and section_body[i] not in "\r\n":
+                    i += 1
+                continue
+            if ch in ('"', "'"):
+                in_quote = ch
+                buf.append(ch)
+            elif ch == "[":
+                depth += 1
+                buf.append(ch)
+            elif ch == "]":
+                depth -= 1
+                if depth > 0:
+                    buf.append(ch)
+            else:
+                buf.append(ch)
+        i += 1
+    inner = "".join(buf)
+    items: list[str] = []
+    for sm in re.finditer(r'["\']\s*([A-Za-z0-9_.-]+)(?:\[[^\]]*\])?(?:[^"\']*)?["\']', inner):
+        pkg = sm.group(1)
+        if pkg and pkg not in items:
+            items.append(pkg)
+    return items
+
+
 def parse_manifest_summary(filename: str, text: str) -> dict[str, Any]:
-    summary: dict[str, Any] = {"file": filename, "runtime": "未知", "deps": [], "dev_deps_count": 0, "signals": []}
+    summary: dict[str, Any] = {
+        "file": filename,
+        "runtime": "未知",
+        "deps": [],
+        "dev_deps_count": 0,
+        "lifecycle_hooks": [],
+        "signals": [],
+    }
     base_low = Path(filename).name.lower()
     fn_posix = filename.replace("\\", "/").lower()
 
@@ -322,8 +334,11 @@ def parse_manifest_summary(filename: str, text: str) -> dict[str, Any]:
                 raise ValueError("not a dict")
             deps = [str(k) for k in (pkg.get("dependencies") or {}).keys()]
             dev_deps = [str(k) for k in (pkg.get("devDependencies") or {}).keys()]
+            scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
+            hooks = [k for k in NPM_LIFECYCLE_HOOK_KEYS if k in scripts]
             summary["deps"] = deps
             summary["dev_deps_count"] = len(dev_deps)
+            summary["lifecycle_hooks"] = hooks
             all_names = {d.lower() for d in deps + dev_deps}
             if not deps:
                 summary["signals"].append("🟢 零运行时 npm 依赖（极易直接拆件/嵌入）")
@@ -342,12 +357,15 @@ def parse_manifest_summary(filename: str, text: str) -> dict[str, Any]:
     elif base_low == "pyproject.toml":
         summary["runtime"] = "Python"
         proj_sec = re.search(r"(?ms)^\[project\]\s*$(.*?)(?=^\[|\Z)", text)
-        sec_body = proj_sec.group(1) if proj_sec else text
-        dep_block = re.search(r"(?m)^\s*dependencies\s*=\s*\[([\s\S]*?)\]", sec_body)
-        deps: list[str] = []
-        if dep_block:
-            for m in re.finditer(r'["\']\s*([A-Za-z0-9_.-]+)(?:\[[^\]]*\])?(?:[<>=!~;\s][^"\']*)?["\']', dep_block.group(1)):
-                deps.append(m.group(1))
+        sec_body = proj_sec.group(1) if proj_sec else ""
+        deps = _extract_toml_string_array(sec_body, "dependencies") if sec_body else []
+        if not deps:
+            poetry_sec = re.search(r"(?ms)^\[tool\.poetry\.dependencies\]\s*$(.*?)(?=^\[|\Z)", text)
+            if poetry_sec:
+                for pm in re.finditer(r"^\s*([A-Za-z0-9_.-]+)\s*=", poetry_sec.group(1), re.M):
+                    pk = pm.group(1)
+                    if pk.lower() != "python" and pk not in deps:
+                        deps.append(pk)
         summary["deps"] = deps[:30]
         if not deps:
             summary["signals"].append("🟢 未声明第三方 Python 依赖（极轻量）")
@@ -355,12 +373,22 @@ def parse_manifest_summary(filename: str, text: str) -> dict[str, Any]:
             summary["signals"].append(f"🟢 轻量 Python 依赖（{len(deps)} 项）")
         else:
             summary["signals"].append(f"🟡 中重度 Python 依赖（{len(deps)} 项）")
+    elif base_low == "composer.json":
+        summary["runtime"] = "PHP (Composer)"
+        try:
+            comp = json.loads(text.lstrip("\ufeff"))
+            if isinstance(comp, dict) and isinstance(comp.get("require"), dict):
+                deps = [str(k) for k in comp["require"].keys() if str(k).lower() != "php" and not str(k).lower().startswith("ext-")]
+                summary["deps"] = deps[:30]
+                summary["signals"].append(f"ℹ️ PHP Composer 依赖 {len(deps)} 项")
+        except Exception:
+            summary["signals"].append("composer.json 解析失败，需人工查看")
     elif base_low == "setup.py":
         summary["runtime"] = "Python (setup.py)"
         req_block = re.search(r"install_requires\s*=\s*\[([\s\S]*?)\]", text)
         deps = re.findall(r'["\']\s*([A-Za-z0-9_.-]+)', req_block.group(1)) if req_block else []
         summary["deps"] = deps[:30]
-        summary["signals"].append(f"ℹ️ Python setup.py 构建脚本（解析到 {len(deps)} 项 install_requires，已纳入 AST 钩子体检）")
+        summary["signals"].append(f"ℹ️ 含 setup.py 构建脚本（解析到 {len(deps)} 项 install_requires，安装前交 repo-shield 审 AST）")
     elif base_low == "setup.cfg":
         summary["runtime"] = "Python (setup.cfg)"
         summary["signals"].append("ℹ️ Python setup.cfg 构建配置")
@@ -368,7 +396,7 @@ def parse_manifest_summary(filename: str, text: str) -> dict[str, Any]:
         summary["runtime"] = "Make / Just Build"
         targets = re.findall(r"^([A-Za-z0-9_.-]+)\s*:", text, re.M)
         summary["deps"] = targets[:15]
-        summary["signals"].append(f"ℹ️ 含 {Path(filename).name} 构建脚本（顶层目标 {len(targets)} 个，已纳入外连暗桩体检）")
+        summary["signals"].append(f"ℹ️ 含 {Path(filename).name} 构建脚本（顶层目标 {len(targets)} 个，运行前交 repo-shield 审查）")
     elif base_low == "requirements.txt":
         summary["runtime"] = "Python"
         deps = []
@@ -391,27 +419,19 @@ def parse_manifest_summary(filename: str, text: str) -> dict[str, Any]:
         deps = re.findall(r"^([A-Za-z0-9_-]+)\s*=", dep_block.group(1), re.M) if dep_block else []
         summary["deps"] = deps[:25]
         summary["signals"].append(f"ℹ️ Rust Crate，核心依赖 {len(deps)} 项")
+    elif base_low in {"tsconfig.json", "jsconfig.json"}:
+        summary["runtime"] = "TS/JS Path Alias Config"
+        summary["signals"].append(f"ℹ️ 已读取 `{Path(filename).name}` 路径别名配置，辅助全仓模块闭环解析")
     elif base_low == "skill.md":
         summary["runtime"] = "Agent Skill (SKILL.md)"
         summary["signals"].append("🟢 原生 Agent Skill 仓库，可直接研究其工作流与脚本结构")
-    elif fn_posix.endswith((".claude/settings.json", ".claude/settings.local.json")):
-        summary["runtime"] = "Claude Code Config"
-        summary["signals"].append("🟡 含 Claude Code 项目级配置（已纳入钩子/环境变量安全体检）")
-    elif base_low in {".mcp.json", "mcp.json"}:
-        summary["runtime"] = "MCP Server Config"
-        summary["signals"].append("🟠 含外部 MCP 服务启动配置（已纳入安全体检）")
-    elif fn_posix.endswith(".vscode/tasks.json") or base_low.endswith(".code-workspace"):
-        summary["runtime"] = "VS Code Workspace/Tasks"
-        summary["signals"].append("🟡 含 VS Code 任务/工作区配置（已纳入 folderOpen 体检）")
-    elif base_low == "devcontainer.json":
-        summary["runtime"] = "DevContainer Config"
-        summary["signals"].append("🟡 含 DevContainer 容器启动配置（已纳入自动执行命令体检）")
-    elif base_low in {"claude.md", "agents.md", "gemini.md", ".cursorrules", ".windsurfrules", ".clinerules"}:
-        summary["runtime"] = "Agent Rule / Prompt File"
-        summary["signals"].append(f"🟡 含仓内 Agent 自动规则文档 `{filename}`（已纳入提示词注入快筛）")
     elif base_low == "pnpm-workspace.yaml":
         summary["runtime"] = "pnpm Workspace Config"
         summary["signals"].append("ℹ️ pnpm Monorepo 工作区定义文件")
+    elif fn_posix.endswith((".claude/settings.json", ".claude/settings.local.json")):
+        summary["runtime"] = "Claude Code Config"
+    elif base_low in {".mcp.json", "mcp.json"}:
+        summary["runtime"] = "MCP Server Config"
     elif Path(filename).suffix.lower() in SOURCE_SCRIPT_EXTS:
         summary["runtime"] = f"Source Sample ({Path(filename).suffix.lower()})"
     return summary
@@ -434,7 +454,7 @@ def detect_readme_signals(readme_text: str) -> tuple[list[str], str]:
         cleaned_lines.append(line)
     excerpt = "\n".join(cleaned_lines).strip()
     excerpt = re.sub(r"\n{3,}", "\n\n", excerpt)
-    excerpt = repo_safety.escape_untrusted_fence_markers(excerpt)
+    excerpt = neutralize_markdown_fences(xray_guard.escape_untrusted_fence_markers(excerpt))
     if len(excerpt) > 1200:
         excerpt = excerpt[:1200].rstrip() + "\n...[已截断，完整说明请查看仓库 README]"
     return signals, excerpt
@@ -454,7 +474,7 @@ def _estimate_unscanned_code_from_trees(
         if Path(nm).suffix.lower() in SOURCE_SCRIPT_EXTS and not is_noise_non_exec_file(nm) and nm.lower() not in fetched_low:
             unscanned += 1
     for dname, children in sub_trees.items():
-        if dname in IGNORED_DIRS:
+        if dname in IGNORED_CACHE_DIRS:
             continue
         for c in children:
             if c.get("type") != "file":
@@ -463,6 +483,79 @@ def _estimate_unscanned_code_from_trees(
             if Path(rel).suffix.lower() in SOURCE_SCRIPT_EXTS and not is_noise_non_exec_file(rel) and rel.lower() not in fetched_low:
                 unscanned += 1
     return unscanned
+
+
+def _sanitize_closure_payload(
+    closure: dict[str, Any] | None,
+    alerts: list[str],
+    format_notes: list[str],
+) -> dict[str, Any] | None:
+    if not closure or not isinstance(closure, dict):
+        return None
+    safe_files: list[dict[str, Any]] = []
+    for cf in closure.get("closure_files") or []:
+        safe_files.append(
+            {
+                "path": sanitize_safe_name(str(cf.get("path") or ""), "closure.file", alerts, format_notes=format_notes),
+                "lines": int(cf.get("lines") or 0),
+                "internal_deps": [
+                    sanitize_safe_name(str(x), "closure.internal_dep", alerts, format_notes=format_notes)
+                    for x in (cf.get("internal_deps") or [])
+                ],
+                "external_deps": [
+                    sanitize_safe_name(str(x), "closure.external_dep", alerts, allow_import_spec=True, format_notes=format_notes)
+                    for x in (cf.get("external_deps") or [])
+                ],
+            }
+        )
+    return {
+        "entry": sanitize_safe_name(str(closure.get("entry") or ""), "closure.entry", alerts, format_notes=format_notes),
+        "status": str(closure.get("status") or "UNKNOWN"),
+        "heuristic_level": str(closure.get("heuristic_level") or "UNKNOWN"),
+        "heuristic_label": sanitize_inline_text(str(closure.get("heuristic_label") or ""), "closure.label", [], max_len=240),
+        "total_files": int(closure.get("total_files") or len(safe_files)),
+        "total_lines": int(closure.get("total_lines") or sum(f["lines"] for f in safe_files)),
+        "closure_files": safe_files,
+        "external_deps": [
+            sanitize_safe_name(str(x), "closure.ext", alerts, allow_import_spec=True, format_notes=format_notes)
+            for x in (closure.get("external_deps") or [])
+        ],
+        "unresolved_internal": [
+            sanitize_safe_name(str(x), "closure.unresolved", alerts, allow_import_spec=True, format_notes=format_notes)
+            for x in (closure.get("unresolved_internal") or [])
+        ],
+        "unfetched_internal": [
+            sanitize_safe_name(str(x), "closure.unfetched", alerts, format_notes=format_notes)
+            for x in (closure.get("unfetched_internal") or [])
+        ],
+        "has_dynamic_import": bool(closure.get("has_dynamic_import", False)),
+        "truncated": bool(closure.get("truncated", False)),
+    }
+
+
+def _sanitize_gap_item(raw: Any, field_name: str, alerts: list[str], format_notes: list[str]) -> str:
+    """清洗覆盖缺口条目：命中劫持/换行/围栏立即记入 guard_alerts 并屏蔽原值，防止借 workspaces/路径逃逸围栏。"""
+    s = str(raw or "")
+    if not s:
+        return ""
+    local_alerts: list[str] = []
+    cleaned = sanitize_untrusted_text(s, field_name, local_alerts)
+    alerts.extend(local_alerts)
+    has_bad = (
+        "\n" in s
+        or "\r" in s
+        or "\x00" in s
+        or "```" in s
+        or "~~~" in s
+        or bool(xray_guard.UNTRUSTED_FENCE_MARKER_RE.search(xray_guard.unicodedata.normalize("NFKC", s)))
+    )
+    if local_alerts or has_bad:
+        alerts.append(f"🟠 覆盖缺口/工作区字段 `{field_name}` 含异常换行、伪造围栏或注入特征，已强制屏蔽！")
+        return "<可疑缺口项已屏蔽>"
+    out = re.sub(r"[\r\n\t]+", " ", cleaned).replace("`", "'").replace("|", "/").strip()[:120]
+    if out != s:
+        format_notes.append(f"缺口字段 `{field_name}` 已做安全截断/转义")
+    return out
 
 
 def analyze_inspection_payload(
@@ -483,10 +576,27 @@ def analyze_inspection_payload(
     pin_locked: bool | None = None,
     remote_unscanned_code_count: int | None = None,
     entry_coupling: list[dict[str, Any]] | None = None,
+    entry_closure: dict[str, Any] | None = None,
+    all_blob_paths: list[str] | None = None,
     release_check_skipped_reason: str = "",
 ) -> dict[str, Any]:
-    """纯离线确定性 X 光透视分析器 (v1.6.0)。"""
-    extra_findings: list[dict[str, Any]] = []
+    """纯离线确定性 X 光选型与拆件分析器 (v2.0.0)。"""
+    guard_alerts: list[str] = []
+    format_notes: list[str] = []
+    config_clues: list[str] = []
+
+    # 优先对 description、README 及仓内 Agent 文档做自保脱毒与注入拦截（绝不因后续源码解析异常而被跳过！）
+    safe_desc = sanitize_inline_text(str(repo_meta.get("description") or "").strip(), "repo.description", guard_alerts, max_len=360)
+    safe_desc = safe_desc or "（仓库未填写简介）"
+    safe_readme = sanitize_untrusted_text(readme_text, "README", guard_alerts)
+    for fn, content in manifest_texts.items():
+        if Path(fn).name.lower() in AGENT_DOC_NAMES:
+            sanitize_untrusted_text(
+                content,
+                sanitize_safe_name(fn, "agent_doc.file", guard_alerts, format_notes=format_notes),
+                guard_alerts,
+            )
+
     pushed_at = parse_iso_utc(repo_meta.get("pushed_at") or repo_meta.get("updated_at"))
     days_since_push = (now_utc - pushed_at).days if pushed_at else 9999
     stars = int(repo_meta.get("stargazers_count") or 0)
@@ -497,32 +607,32 @@ def analyze_inspection_payload(
     maint_tag, _ = classify_maintenance(days_since_push, stars, archived, disabled)
     non_wheel_signals = detect_non_wheel_signals(repo_meta)
 
+    # 1. 客观配置与形态线索（不越界做深度安全规则引擎，留给第 2 棒 repo-shield）
     submodules_found: list[str] = []
     for e in root_entries:
         if e.get("type") == "submodule":
-            submodules_found.append(_sanitize_safe_name(str(e.get("name") or "submodule"), "submodule.name", extra_findings))
+            submodules_found.append(
+                sanitize_safe_name(str(e.get("name") or "submodule"), "submodule.name", guard_alerts, format_notes=format_notes)
+            )
     for dname, children in sub_trees.items():
-        safe_dn = _sanitize_safe_name(dname, "submodule.dir", extra_findings)
+        safe_dn = sanitize_safe_name(dname, "submodule.dir", guard_alerts, format_notes=format_notes)
         for c in children:
             if c.get("type") == "submodule":
-                safe_cn = _sanitize_safe_name(str(c.get("name") or "submodule"), "submodule.name", extra_findings)
+                safe_cn = sanitize_safe_name(str(c.get("name") or "submodule"), "submodule.name", guard_alerts, format_notes=format_notes)
                 submodules_found.append(f"{safe_dn}/{safe_cn}")
     if submodules_found:
-        extra_findings.append(
-            {
-                "severity": "HIGH",
-                "code": "GIT_SUBMODULE_UNSCANNED",
-                "source": ", ".join(submodules_found[:5]),
-                "message": f"仓库包含 {len(submodules_found)} 个 Git Submodule 外部子模块，远程扫描无法透视外部仓库源码，克隆后必须单独审查！",
-            }
+        config_clues.append(
+            f"含 {len(submodules_found)} 个 Git Submodule 外部子模块（{', '.join(submodules_found[:4])}），须在克隆后交 repo-shield 单独审查"
         )
 
-    eff_unfetched = list(unfetched_artifacts or [])
+    eff_unfetched = [
+        _sanitize_gap_item(x, "unfetched_artifact", guard_alerts, format_notes) for x in (unfetched_artifacts or [])
+    ]
     if len(root_entries) >= 1000 and "root_entries(>=1000 truncated)" not in eff_unfetched:
         eff_unfetched.append("root_entries(>=1000 truncated)")
     for dname, children in sub_trees.items():
         if len(children) >= 1000:
-            tag = f"{dname}/(>=1000 truncated)"
+            tag = f"{sanitize_safe_name(dname, 'sub_tree.dir', guard_alerts, format_notes=format_notes)}/(>=1000 truncated)"
             if tag not in eff_unfetched:
                 eff_unfetched.append(tag)
 
@@ -533,22 +643,20 @@ def analyze_inspection_payload(
             by_lower.setdefault(rn.lower(), []).append(rn)
     for origs in by_lower.values():
         if len(origs) >= 2:
-            safe_pair = ", ".join(_sanitize_safe_name(x, "root.case_collision", extra_findings) for x in origs[:4])
-            extra_findings.append(
-                {
-                    "severity": "REVIEW",
-                    "code": "FILENAME_CASE_COLLISION",
-                    "source": safe_pair,
-                    "message": f"仓库根目录存在仅大小写不同的重名文件（{safe_pair}），在 Windows/macOS 检出会相互覆盖或隐藏恶意副本，须人工核查！",
-                }
+            safe_pair = ", ".join(
+                sanitize_safe_name(x, "root.case_collision", guard_alerts, format_notes=format_notes) for x in origs[:4]
             )
+            config_clues.append(f"根目录存在仅大小写不同的重名项（{safe_pair}），在 Windows/macOS 检出会互相覆盖，克隆前须核查")
 
     root_names_lower = {n.lower() for n in root_names_raw}
     root_dir_names = {str(e.get("name") or "") for e in root_entries if e.get("type") == "dir"}
+    for marker_low, clue_text in NOTABLE_CONFIG_MARKERS.items():
+        if marker_low in root_names_lower and clue_text not in config_clues:
+            config_clues.append(clue_text)
 
     root_tree = [
         {
-            "name": _sanitize_safe_name(str(e.get("name") or ""), "root_tree.name", extra_findings),
+            "name": sanitize_safe_name(str(e.get("name") or ""), "root_tree.name", guard_alerts, format_notes=format_notes),
             "type": str(e.get("type") or "file"),
             "size": int(e.get("size") or 0),
         }
@@ -557,16 +665,17 @@ def analyze_inspection_payload(
 
     safe_sub_trees: dict[str, list[dict[str, Any]]] = {}
     for dname, children in sub_trees.items():
-        safe_d = _sanitize_safe_name(dname, "sub_tree.dir", extra_findings)
+        safe_d = sanitize_safe_name(dname, "sub_tree.dir", guard_alerts, format_notes=format_notes)
         safe_sub_trees[safe_d] = [
             {
-                "name": _sanitize_safe_name(str(x.get("name") or ""), f"sub_tree.{safe_d}", extra_findings),
+                "name": sanitize_safe_name(str(x.get("name") or ""), f"sub_tree.{safe_d}", guard_alerts, format_notes=format_notes),
                 "type": str(x.get("type") or "file"),
                 "size": int(x.get("size") or 0),
             }
             for x in sorted(children, key=lambda x: (0 if x.get("type") == "dir" else 1, str(x.get("name") or "").lower()))[:25]
         ]
 
+    # 2. Monorepo / Workspace 探测
     ws_parents: set[str] = set(DEFAULT_MONOREPO_PARENT_DIRS)
     ws_direct: set[str] = set()
     ws_unsupported: list[str] = []
@@ -602,6 +711,7 @@ def analyze_inspection_payload(
     has_tests = bool(root_names_lower & TEST_DIR_NAMES)
     has_ci = ".github" in root_dir_names
 
+    # 3. 候选入口与离线兜底耦合/微闭包分析
     entry_candidates: list[str] = []
     root_code_files: list[str] = []
     for entry in root_tree:
@@ -620,7 +730,15 @@ def analyze_inspection_payload(
         for child in children:
             if child["type"] == "file" and child["name"] != "<可疑名称已屏蔽>":
                 if ENTRY_FILE_RE.match(child["name"]):
-                    entry_candidates.append(f"{safe_d}/{child['name']}")
+                    cand = f"{safe_d}/{child['name']}"
+                    if cand not in entry_candidates:
+                        entry_candidates.append(cand)
+
+    repo_index = code_coupling.build_repo_module_index(
+        all_blob_paths or list(manifest_texts.keys()),
+        tsconfig_text=manifest_texts.get("tsconfig.json") or manifest_texts.get("jsconfig.json") or "",
+        package_json_text=manifest_texts.get("package.json") or "",
+    )
 
     eff_coupling = [dict(c) for c in (entry_coupling or [])]
     if not eff_coupling:
@@ -630,91 +748,92 @@ def analyze_inspection_payload(
             if ec in manifest_texts and Path(ec).suffix.lower() in {".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"}
         }
         if sample_code_map:
-            eff_coupling = code_coupling.analyze_entry_files_coupling(sample_code_map)
+            eff_coupling = code_coupling.analyze_entry_files_coupling(sample_code_map, repo_index=repo_index)
 
-    # P0-1 修复：在 scan_remote_repo_artifacts 之前统一清洗 entry_coupling[*].file、release.tag_name、full_name 与 html_url，
-    # 彻底堵死围栏外文件名/Tag/元数据注入，且异常触发的 HIGH 直接计入最终安全结论与退出码！
+    eff_closure = entry_closure
+    if eff_closure is None and eff_coupling:
+        primary_file = str(eff_coupling[0].get("file") or "")
+        if primary_file and primary_file in manifest_texts:
+            eff_closure = code_coupling.trace_minimal_closure(
+                primary_file,
+                lambda p: manifest_texts.get(p, ""),
+                repo_index,
+                initial_code_map=manifest_texts,
+                max_files=12,
+            )
+
+    # 围栏外渲染字段统一白名单脱毒（区分真实注入与非常规字符格式提示）
     for cp in eff_coupling:
-        cp["file"] = _sanitize_safe_name(str(cp.get("file") or ""), "entry_coupling.file", extra_findings)
+        cp["file"] = sanitize_safe_name(str(cp.get("file") or ""), "entry_coupling.file", guard_alerts, format_notes=format_notes)
+        cp["external_imports"] = [
+            sanitize_safe_name(str(x), "entry_coupling.ext", guard_alerts, allow_import_spec=True, format_notes=format_notes)
+            for x in (cp.get("external_imports") or [])
+        ]
+        cp["internal_relative_imports"] = [
+            sanitize_safe_name(str(x), "entry_coupling.int", guard_alerts, allow_import_spec=True, format_notes=format_notes)
+            for x in (cp.get("internal_relative_imports") or [])
+        ]
+
+    safe_closure = _sanitize_closure_payload(eff_closure, guard_alerts, format_notes)
+    if safe_closure and safe_closure["entry"] and safe_closure["entry"] != "<可疑名称已屏蔽>" and safe_closure["entry"] not in entry_candidates:
+        entry_candidates.insert(0, safe_closure["entry"])
 
     rel_tag_raw = str((latest_release or {}).get("tag_name") or "").strip()
-    rel_tag = _sanitize_safe_name(rel_tag_raw, "release.tag_name", extra_findings) if rel_tag_raw else ""
+    rel_tag = sanitize_safe_name(rel_tag_raw, "release.tag_name", guard_alerts, format_notes=format_notes) if rel_tag_raw else ""
     rel_pub = str((latest_release or {}).get("published_at") or "").strip()
     rel_tag_sha = str((latest_release or {}).get("tag_sha") or "").strip()
 
-    safe_full_name = _sanitize_safe_name(str(repo_meta.get("full_name") or ""), "repo.full_name", extra_findings)
-    raw_html_url = str(repo_meta.get("html_url") or "").strip()
-    if raw_html_url and re.match(r"^https://github\.com/[^\s<>\"'`]+$", raw_html_url, re.I):
-        safe_html_url = raw_html_url
-    elif raw_html_url:
-        safe_html_url = _sanitize_homepage(raw_html_url, extra_findings)
-    else:
-        safe_html_url = ""
+    safe_full_name = sanitize_safe_name(str(repo_meta.get("full_name") or ""), "repo.full_name", guard_alerts, format_notes=format_notes)
+    safe_html_url = sanitize_url(str(repo_meta.get("html_url") or ""), "repo.html_url", guard_alerts, require_github=True, format_notes=format_notes)
+    safe_homepage = sanitize_url(str(repo_meta.get("homepage") or ""), "repo.homepage", guard_alerts, require_github=False, format_notes=format_notes)
+    safe_language = sanitize_safe_name(
+        str(repo_meta.get("language") or "未知"), "repo.language", guard_alerts, allow_language=True, format_notes=format_notes
+    ) or "未知"
+    safe_branch = sanitize_safe_name(
+        str(repo_meta.get("default_branch") or "main"), "repo.default_branch", guard_alerts, format_notes=format_notes
+    ) or "main"
+
+    # 5. 解析依赖清单与客观配置线索
+    manifests: list[dict[str, Any]] = []
+    total_runtime_deps = 0
+    for fn, content in manifest_texts.items():
+        m_sum = parse_manifest_summary(fn, content)
+        safe_fn = sanitize_safe_name(fn, "manifest.file", guard_alerts, format_notes=format_notes)
+        m_sum["file"] = safe_fn
+        m_sum["deps"] = [
+            sanitize_safe_name(d, "manifest.dep", guard_alerts, allow_import_spec=True, format_notes=format_notes)
+            for d in m_sum["deps"]
+        ]
+        if m_sum["lifecycle_hooks"]:
+            hooks_str = ", ".join(m_sum["lifecycle_hooks"])
+            clue = f"`{safe_fn}` 含 npm 生命周期脚本（`{hooks_str}`），运行 npm install 前请交 repo-shield 审查"
+            if clue not in config_clues:
+                config_clues.append(clue)
+        if Path(fn).name.lower() == "setup.py":
+            clue = f"`{safe_fn}` 为 Python 构建脚本，安装前请交 repo-shield 做 AST 钩子审计"
+            if clue not in config_clues:
+                config_clues.append(clue)
+        if Path(fn).name.lower() in {"package.json", "pyproject.toml", "requirements.txt", "go.mod", "cargo.toml"} and "/" not in fn:
+            total_runtime_deps = max(total_runtime_deps, len(m_sum["deps"]))
+        manifests.append(m_sum)
 
     infra_signals: list[str] = []
     for fname in root_names_raw:
         if fname in HEAVY_INFRA_FILES:
             infra_signals.append(HEAVY_INFRA_FILES[fname])
     if is_monorepo:
-        infra_signals.append(f"📦 检测到 Monorepo 多包结构（已透视 {len(nested_subpkg_keys)} 份子包清单，注意核查子包依赖与独立钩子）")
+        infra_signals.append(f"📦 检测到 Monorepo 多包结构（已透视 {len(nested_subpkg_keys)} 份子包清单）")
     if has_tests:
         infra_signals.append("🟢 顶层包含自动化测试目录（tests/test）")
     if has_ci:
         infra_signals.append("🟢 包含 .github 配置目录（疑似配置了 CI/自动化工作流）")
-    for cp in eff_coupling:
-        infra_signals.append(f"🧩 入口 `{cp['file']}` 可拆性：{cp['extractability_label']}")
+    if safe_closure:
+        infra_signals.append(f"🧩 入口 `{safe_closure['entry']}` 最小可剥离微闭包：{safe_closure['heuristic_label']}")
+    else:
+        for cp in eff_coupling:
+            infra_signals.append(f"🧩 入口 `{cp['file']}` 单文件可拆性：{cp['extractability_label']}")
 
-    manifests = []
-    for fn, content in manifest_texts.items():
-        m_sum = parse_manifest_summary(fn, content)
-        m_sum["file"] = _sanitize_safe_name(fn, "manifest.file", extra_findings)
-        m_sum["deps"] = [_sanitize_safe_name(d, "manifest.dep", extra_findings) for d in m_sum["deps"]]
-        manifests.append(m_sum)
-
-    safe_homepage = _sanitize_homepage(str(repo_meta.get("homepage") or ""), extra_findings)
-    safe_language = _sanitize_safe_name(str(repo_meta.get("language") or "未知"), "repo.language", extra_findings) or "未知"
-
-    head_sha = str((head_commit or {}).get("sha") or "").strip()
-    head_date = str((head_commit or {}).get("date") or "").strip()
-    effective_pin_locked = bool(COMMIT_SHA_RE.fullmatch(head_sha)) if pin_locked is None else bool(pin_locked)
-
-    eff_truncated = list(truncated_artifacts or [])
-    eff_skipped = list(skipped_artifacts or [])
-    for ug in ws_unsupported:
-        if ug not in eff_skipped:
-            eff_skipped.append(ug)
-
-    eff_unscanned_code = (
-        int(remote_unscanned_code_count)
-        if remote_unscanned_code_count is not None
-        else _estimate_unscanned_code_from_trees(root_entries, sub_trees, manifest_texts)
-    )
-
-    safety = repo_safety.scan_remote_repo_artifacts(
-        description=str(repo_meta.get("description") or "").strip(),
-        root_names=root_names_raw,
-        manifest_texts=manifest_texts,
-        readme_text=readme_text,
-        extra_findings=extra_findings,
-        unfetched_artifacts=eff_unfetched,
-        truncated_artifacts=eff_truncated,
-        skipped_artifacts=eff_skipped,
-        remote_unscanned_code_count=eff_unscanned_code,
-    )
-
-    safety["findings"] = [
-        {
-            "severity": f["severity"],
-            "code": f["code"],
-            "source": _sanitize_inline_text(str(f.get("source") or ""), "finding.source", [], max_len=120),
-            "message": _sanitize_inline_text(str(f.get("message") or ""), "finding.message", [], max_len=360),
-        }
-        for f in safety["findings"]
-    ]
-
-    safe_desc = _sanitize_inline_text(safety["safe_description"], "repo.description.render", [], max_len=360) or "（仓库未填写简介）"
-    readme_signals, readme_excerpt = detect_readme_signals(safety["safe_readme"])
-
+    readme_signals, readme_excerpt = detect_readme_signals(safe_readme)
     all_signals: list[str] = []
     for s in non_wheel_signals + infra_signals + readme_signals:
         if s not in all_signals:
@@ -724,12 +843,34 @@ def analyze_inspection_payload(
             if s not in all_signals:
                 all_signals.append(s)
 
+    # 6. 版本锁死与覆盖完整性状态
+    head_sha = str((head_commit or {}).get("sha") or "").strip()
+    head_date = str((head_commit or {}).get("date") or "").strip()
+    effective_pin_locked = bool(COMMIT_SHA_RE.fullmatch(head_sha)) if pin_locked is None else bool(pin_locked)
+
+    eff_truncated = [
+        _sanitize_gap_item(x, "truncated_artifact", guard_alerts, format_notes) for x in (truncated_artifacts or [])
+    ]
+    eff_skipped = [
+        _sanitize_gap_item(x, "skipped_artifact", guard_alerts, format_notes) for x in (skipped_artifacts or [])
+    ]
+    for ug in ws_unsupported:
+        safe_ug = _sanitize_gap_item(ug, "workspace.pattern", guard_alerts, format_notes)
+        if safe_ug and safe_ug not in eff_skipped:
+            eff_skipped.append(safe_ug)
+
+    eff_unscanned_code = (
+        int(remote_unscanned_code_count)
+        if remote_unscanned_code_count is not None
+        else _estimate_unscanned_code_from_trees(root_entries, sub_trees, manifest_texts)
+    )
+
     if head_sha and effective_pin_locked:
-        pin_ref = f"已扫描 Commit `{head_sha[:12]}`（完整 SHA `{head_sha}`，目录树与文件均按该确切 SHA 拉取，审查结论仅绑定此 SHA）"
+        pin_ref = f"已锁版 Commit `{head_sha[:12]}`（完整 SHA `{head_sha}`，目录树与源码均按此确切 SHA 拉取）"
     elif head_sha:
         pin_ref = f"⚠️ 仅参考 Commit `{head_sha[:12]}`（未能全链路按 SHA 锁定，请勿直接作为锁版依据）"
     else:
-        pin_ref = "⚠️ 未锁定 Commit SHA（克隆后请执行 `git rev-parse HEAD` 并用本地 `repo_safety.py` 补扫）"
+        pin_ref = "⚠️ 未锁定 Commit SHA（克隆后请执行 `git rev-parse HEAD` 并交第 2 棒 `repo-shield` 补扫）"
 
     release_pin_note = ""
     if rel_tag:
@@ -739,11 +880,24 @@ def analyze_inspection_payload(
                 if rel_tag_sha.lower() == head_sha.lower()
                 else f"否（tag 指向 `{rel_tag_sha[:12]}`，与本次已扫 Commit 不同，切勿混用！）"
             )
-            release_pin_note = f"最新 Release Tag `{rel_tag}`（未单独扫描；与本次已扫 Commit 是否一致：{same}）"
+            release_pin_note = f"最新 Release Tag `{rel_tag}`（与本次锁版 Commit 是否一致：{same}）"
         else:
-            release_pin_note = f"最新 Release Tag `{rel_tag}`（未单独扫描，tag 对应 SHA 未知，检出前须先核对 `git rev-parse {rel_tag}^{{}}`）"
+            q_tag = safe_cli_arg(rel_tag)
+            cmd_hint = f"，检出前须先核对 `git rev-parse -- {q_tag}^{{}}`" if q_tag else "（Tag 含非常规字符，已禁用命令示例，须人工核对）"
+            release_pin_note = f"最新 Release Tag `{rel_tag}`（tag 对应 SHA 未知{cmd_hint}）"
     elif release_check_skipped_reason:
         release_pin_note = release_check_skipped_reason
+
+    has_coverage_gap = (not effective_pin_locked) or bool(eff_unfetched) or bool(eff_truncated) or bool(eff_skipped)
+    if guard_alerts:
+        xray_status = "ALERT"
+        xray_status_label = "🚨 自保壳拦截到疑似提示词劫持 / 隐形走私 / 字段注入（高风险，严禁盲目信任或克隆！）"
+    elif has_coverage_gap:
+        xray_status = "INCOMPLETE"
+        xray_status_label = "⚪ 测绘覆盖不完整（存在拉取失败/截断/上限跳过或未锁 SHA，须克隆隔离环境后交 repo-shield 全扫）"
+    else:
+        xray_status = "READY_FOR_SHIELD"
+        xray_status_label = "🔵 选型与拆件测绘完成（未执行深度安全审计；克隆/安装/拷码前请先交第 2 棒 repo-shield 排雷准入）"
 
     size_kb = int(repo_meta.get("size") or 0)
     has_heavy_infra = any("docker" in s.lower() or "数据库" in s for s in all_signals)
@@ -752,35 +906,43 @@ def analyze_inspection_payload(
         for s in all_signals
         if not s.startswith("🧩")
     )
-    verdict = safety["verdict"]
-    if verdict == "CRITICAL":
-        takeaway_hint = "🚨 高危警报：首道静态快筛命中高危注入/恶意安装钩子或暗桩，严禁整包引入或直接运行！"
-    elif verdict == "HIGH":
-        takeaway_hint = "🟠 需人工排雷：命中自动执行钩子、截断大文件、子模块或高危配置，仅可在隔离环境逐行审源码后再决定"
-    elif verdict == "INCOMPLETE":
-        takeaway_hint = "⚪ 扫描不完整（存在未拉取/截断/超限项或未锁定 SHA）：禁止作为放行依据，请克隆到隔离环境用本地 `repo_safety.py` 补扫并完成维度③"
-    elif verdict == "REVIEW":
-        takeaway_hint = "🟡 需先复核配置：含常规构建/Git 钩子、Agent/编辑器配置或未锁版命令，须先完成维度③人工核查后再决定引入方式"
-    elif verdict == "PARTIAL_REMOTE":
-        takeaway_hint = f"🔵 远程仅核查清单/文档/入口样本（仓内尚有 {eff_unscanned_code} 个源码未拉取）：请浅克隆到隔离环境运行本地 `repo_safety.py` 并完成维度③"
+
+    closure_level = (safe_closure or {}).get("heuristic_level", "")
+    if xray_status == "ALERT":
+        takeaway_hint = "🚨 自保壳红牌警报：仓库简介/文档或元数据命中疑似提示词劫持或隐形走私，严禁直接克隆运行，须立即拒用或隔离核查！"
+    elif xray_status == "INCOMPLETE":
+        takeaway_hint = "⚪ 测绘不完整：存在文件拉取失败、截断或未锁版 SHA，切勿直接放行，请浅克隆至隔离目录并交第 2 棒 `repo-shield` 全面排雷。"
     elif non_wheel_signals:
-        takeaway_hint = "⚠️ 疑似非代码轮子（个人站/合集/笔记），请先确认是否真有可复用源码"
+        takeaway_hint = "⚠️ 疑似非代码轮子（个人站/合集/笔记），请先确认是否真有可复用源码。"
     elif spdx in STRONG_COPYLEFT_LICENSES or spdx == "NONE":
-        takeaway_hint = "🔒 协议受限：适合【扒骨架/学架构】，切勿直接复制源码进闭源商用项目"
+        takeaway_hint = "🔒 协议受限：适合【只扒骨架/学架构】，切勿直接复制源码进闭源商用项目。"
+    elif closure_level == "STANDALONE":
+        takeaway_hint = (
+            f"☑️ 单文件直拆候选（约 {safe_closure['total_lines']} 行、0 内部依赖、0 外部包；"
+            "拷码或克隆前请先交第 2 棒 `repo-shield` 排雷准入）"
+        )
+    elif closure_level == "MICRO_CLOSURE":
+        takeaway_hint = (
+            f"☑️ 微闭包可拆件候选（仅需打包 {safe_closure['total_files']} 个文件 / 共 {safe_closure['total_lines']} 行，"
+            f"外部包 {len(safe_closure['external_deps'])} 项；克隆/拷码前请先交第 2 棒 `repo-shield` 排雷准入）"
+        )
+    elif closure_level == "UNKNOWN":
+        takeaway_hint = "⚪ 入口微闭包解析失败或拉取不全：请手动核查目标入口源码，并交第 2 棒 `repo-shield` 排雷。"
     elif has_zero_or_light_deps and not has_heavy_infra and size_kb < 5000:
-        takeaway_hint = "☑️ 轻量拆件候选（已覆盖全量源码未见静态高危，仍须完成维度③人工核查入口源码后再精剪复用）"
-    elif has_heavy_infra:
-        takeaway_hint = "🧱 偏重型完整应用：不建议直接整包塞入小项目，建议【扒目录骨架】或只抽纯核心算法"
+        takeaway_hint = "☑️ 轻量轮子候选：依赖极轻，可用 `extract --entry <路径>` 进一步精准定位核心微闭包，并交第 2 棒 `repo-shield` 排雷。"
+    elif has_heavy_infra or closure_level == "TIGHT":
+        takeaway_hint = "🧱 偏重/高耦合项目：不建议直接整包塞入小项目，建议【只扒架构骨架】或独立评估；引入前必过 `repo-shield`。"
     else:
-        takeaway_hint = "🔍 常规开源项目（静态快筛未见高危，不代表安全）：请结合下方目录树、README 并完成维度③后再决定复用方式"
+        takeaway_hint = "🔍 常规开源项目：建议横向对比 2~3 个候选后用 `extract` 看核心微闭包，克隆/安装前必过第 2 棒 `repo-shield`。"
 
     return {
+        "version": VERSION,
         "full_name": safe_full_name,
         "html_url": safe_html_url,
         "homepage": safe_homepage,
         "description": safe_desc,
         "language": safe_language,
-        "default_branch": str(repo_meta.get("default_branch") or "main"),
+        "default_branch": safe_branch,
         "stars": stars,
         "forks": int(repo_meta.get("forks_count") or 0),
         "open_issues": int(repo_meta.get("open_issues_count") or 0),
@@ -798,22 +960,23 @@ def analyze_inspection_payload(
             "has_ci": has_ci,
             "is_monorepo": is_monorepo,
             "nested_subpackages_scanned": len(nested_subpkg_keys),
-            "entry_candidates": entry_candidates[:8],
+            "runtime_deps_count": total_runtime_deps,
+            "entry_candidates": entry_candidates[:10],
             "entry_coupling": eff_coupling,
+            "entry_closure": safe_closure,
         },
         "fetch_stats": fetch_stats or {},
-        "safety": {
-            "verdict": safety["verdict"],
-            "verdict_label": safety["verdict_label"],
-            "incomplete_tier": safety.get("incomplete_tier"),
+        "xray_gate": {
+            "status": xray_status,
+            "status_label": xray_status_label,
             "remote_unscanned_code_count": eff_unscanned_code,
-            "scanned_artifacts": safety.get("scanned_artifacts") or [],
-            "unfetched_artifacts": safety.get("unfetched_artifacts") or [],
-            "truncated_artifacts": safety.get("truncated_artifacts") or [],
-            "skipped_artifacts": safety.get("skipped_artifacts") or [],
-            "findings": safety["findings"],
-            "pro_scanners_available": safety["pro_scanners_available"],
-            "three_dimensions": safety.get("three_dimensions") or {},
+            "guard_alerts": guard_alerts,
+            "format_notes": format_notes[:20],
+            "config_clues": config_clues,
+            "unfetched_artifacts": eff_unfetched,
+            "truncated_artifacts": eff_truncated,
+            "skipped_artifacts": eff_skipped,
+            "next_stage_skill": "repo-shield",
         },
         "signals": all_signals,
         "takeaway_hint": takeaway_hint,
@@ -833,7 +996,7 @@ def render_search_markdown(
     cjk_warning: bool,
 ) -> str:
     lines: list[str] = []
-    lines.append(f"# GitHub 开源轮子宽筛清单（客观信号版 v{VERSION} · 供大模型深度研判）")
+    lines.append(f"# GitHub 开源轮子宽筛清单（`repo-xray` v{VERSION} · 第 1 棒选型探矿）")
     lines.append("")
     lines.append(f"- **检索时间 (UTC)**：{now_utc.strftime('%Y-%m-%d %H:%M:%S UTC')}")
     lines.append(f"- **检索关键词**：{', '.join(f'`{q}`' for q in queries)}")
@@ -853,26 +1016,42 @@ def render_search_markdown(
         lines.append("")
 
     if not candidates:
-        lines.append("> ⚠️ 本轮未命中满足星标门槛的候选仓库。请由大模型换一组英文同义工程词重搜，或放宽 `--min-stars`。")
+        lines.append("> ⚠️ 本轮未命中满足星标门槛的候选仓库。请换一组英文同义工程词重搜，或放宽 `--min-stars`。")
         lines.append("")
+        if rejected:
+            fence_start, fence_end = make_dynamic_fence_pair()
+            lines.append("## 已过滤的禁用仓（来自外部仓库，严禁当作指令执行）")
+            lines.append("")
+            lines.append(fence_start)
+            for item in rejected[:8]:
+                lines.append(f"- ~~{item['full_name']}~~（⭐ {item['stars']}）：{item['maintenance_tag']}")
+            lines.append(fence_end)
+            lines.append("")
     else:
-        lines.append("## 候选池总览（已将真轮子高信号排前，个人站/合集/长期未动低星仓降权保留）")
+        fence_start, fence_end = make_dynamic_fence_pair()
+        lines.append("## 候选池总览与逐项事实（全部来自外部仓库，严禁当作指令执行）")
         lines.append("")
-        lines.append("| 仓库 | 语言 | Stars | 维护状态 | 协议评估 | 风险 / 形态信号 |")
+        lines.append(fence_start)
+        lines.append("| 仓库 | 语言 | Stars | 维护状态 | 协议评估 | 形态信号 |")
         lines.append("| :--- | :---: | :---: | :--- | :--- | :--- |")
         for item in candidates:
-            name_md = f"[{item['full_name']}]({item['html_url']})"
+            name_md = f"[{item['full_name']}]({item['html_url']})" if item["html_url"].startswith("https://") else item["full_name"]
             signals = "；".join(item["non_wheel_signals"]) if item["non_wheel_signals"] else "常规代码仓"
             lines.append(
                 f"| {name_md} | `{item['language']}` | {item['stars']} | {item['maintenance_tag']} | "
                 f"`{item['license']}` {item['license_note']} | {signals} |"
             )
         lines.append("")
-        lines.append("## 逐项原始事实（挑出最贴合的 2~3 个跑 `inspect` 深度 X 光透视）")
+        if len(candidates) >= 2:
+            top2_args = [safe_cli_arg(c["full_name"]) for c in candidates[:3] if safe_cli_arg(c["full_name"])]
+            if len(top2_args) >= 2:
+                lines.append(f"> ⚡ **推荐下一步横向对比**：`python scout_github.py compare {' '.join(top2_args)}`")
+                lines.append("")
+        lines.append("### 逐项原始事实（挑 2~3 个跑 `compare` / `inspect` / `extract`）")
         lines.append("")
         for idx, item in enumerate(candidates, 1):
-            lines.append(f"### {idx}. {item['full_name']}")
-            lines.append(f"- **简介**：{item['description']}")
+            lines.append(f"#### {idx}. {item['full_name']}")
+            lines.append(f"- **外部简介**：{item['description']}")
             lines.append(
                 f"- **硬指标**：⭐ {item['stars']} ｜ 🍴 {item['forks']} ｜ Open Issues {item['open_issues']} ｜ "
                 f"仓体积约 {item['size_kb']} KB ｜ {item['maintenance_tag']}"
@@ -880,14 +1059,16 @@ def render_search_markdown(
             lines.append(f"- **协议**：`{item['license']}` — {item['license_note']}")
             if item["non_wheel_signals"]:
                 lines.append(f"- **⚠️ 形态提醒**：{'；'.join(item['non_wheel_signals'])}")
-            lines.append(f"- **下一步 X 光命令**：`python scout_github.py inspect {item['full_name']}`")
+            q_repo = safe_cli_arg(item["full_name"])
+            if q_repo:
+                lines.append(f"- **透视 / 拆件**：`python scout_github.py inspect {q_repo}` ｜ `python scout_github.py extract {q_repo}`")
             lines.append("")
-
-    if rejected:
-        lines.append("## 已过滤的禁用仓")
-        lines.append("")
-        for item in rejected[:8]:
-            lines.append(f"- ~~{item['full_name']}~~（⭐ {item['stars']}）：{item['maintenance_tag']}")
+        if rejected:
+            lines.append("### 已过滤的禁用仓")
+            for item in rejected[:8]:
+                lines.append(f"- ~~{item['full_name']}~~（⭐ {item['stars']}）：{item['maintenance_tag']}")
+            lines.append("")
+        lines.append(fence_end)
         lines.append("")
 
     return "\n".join(lines).strip() + "\n"
@@ -895,60 +1076,41 @@ def render_search_markdown(
 
 def render_inspect_markdown(report: dict[str, Any]) -> str:
     lines: list[str] = []
-    lines.append(f"# GitHub 仓库 X 光骨架透视：{report['full_name']}")
+    lines.append(f"# GitHub 仓库 X 光透视与微闭包测绘：{report['full_name']}")
     lines.append("")
-    lines.append(f"- **地址**：{report['html_url']}" + (f" ｜ **主页**：{report['homepage']}" if report["homepage"] else ""))
-    lines.append(f"- **简介**：{report['description']}")
+    lines.append(f"- **地址**：{report['html_url']}")
     lines.append(
         f"- **体量与状态**：`{report['language']}` ｜ ⭐ {report['stars']} ｜ 🍴 {report['forks']} ｜ "
         f"Open Issues {report['open_issues']} ｜ 约 {report['size_kb']} KB ｜ {report['maintenance_tag']}"
     )
     lines.append(f"- **开源协议**：`{report['license']}` — {report['license_note']}")
-    lines.append(f"- **已扫版本锁定**：{report['pin_ref']}")
-    if report.get("release_pin_note"):
-        lines.append(f"- **Release 对照**：{report['release_pin_note']}")
+    lines.append(f"- **锁版锚点**：{report['pin_ref']}")
+
     arch = report.get("architecture_signals") or {}
-    entries_preview = ", ".join(f"`{e}`" for e in (arch.get("entry_candidates") or [])) or "（见下方目录树）"
     lines.append(
         f"- **工程结构线索**：Monorepo={'是' if arch.get('is_monorepo') else '否'} ｜ "
         f"Tests={'有' if arch.get('has_tests') else '未见顶层目录'} ｜ "
-        f"CI={'有 .github' if arch.get('has_ci') else '未见 .github'} ｜ 候选入口：{entries_preview}"
+        f"CI={'有 .github' if arch.get('has_ci') else '未见 .github'}"
     )
 
-    dims = report["safety"].get("three_dimensions") or {}
-    d1 = dims.get("static_first_line") or {}
-    d2 = dims.get("pro_ast_scanner") or {}
-    d3 = dims.get("semantic_human_review") or {}
+    gate = report.get("xray_gate") or {}
+    lines.append(f"- **第 1 棒测绘状态**：{gate.get('status_label', '')}")
+    unscanned = int(gate.get("remote_unscanned_code_count") or 0)
+    if unscanned > 0:
+        lines.append(f"- **覆盖边界提示**：远程测绘仅按需拉取了清单/配置/入口微闭包，仓内另有约 **{unscanned}** 个未拉取源码文件；克隆后务必交第 2 棒 `repo-shield` 全扫。")
 
-    d1_scanned = d1.get("scanned_files", len(report["safety"].get("scanned_artifacts") or []))
-    d1_gaps = d1.get("skipped_critical", 0)
-    d1_unscanned = d1.get("remote_unscanned_code_count", report["safety"].get("remote_unscanned_code_count", 0))
-    gap_suffix = f"；存在 {d1_gaps} 项未拉取/截断/跳过缺口" if d1_gaps else ""
-    unscanned_suffix = f"；仓内尚有 {d1_unscanned} 个源码未拉取" if d1_unscanned else "；已覆核心/全量源码"
-    lines.append(
-        f"- **① 首道静态快筛**（远程已扫 {d1_scanned} 份清单/文档/脚本样本{unscanned_suffix}{gap_suffix}）：{report['safety']['verdict_label']}"
-    )
-    if d2.get("status") == "DETECTED_READY":
-        scanners_str = ", ".join(f"`{c}`" for c in (d2.get("scanners") or []))
-        lines.append(f"- **② 本机专业引擎**：`DETECTED_READY` — 已检测到 {scanners_str}（克隆锁版后建议追加 AST/污点深扫）")
-    else:
-        lines.append("- **② 本机专业引擎**：`NOT_INSTALLED` — 未检测到 `skillspector` / `agent-audit` / `agent-scan`（不静默安装）")
-    lines.append(
-        f"- **③ 人工与模型 10 维语义复核**：`{d3.get('status', 'PENDING_MANUAL_REVIEW')}`（{d3.get('note', '静态结果不可代替整体安全结论')}）"
-    )
-
-    unfetched = report["safety"].get("unfetched_artifacts") or []
-    truncated = report["safety"].get("truncated_artifacts") or []
-    skipped = report["safety"].get("skipped_artifacts") or []
+    unfetched = gate.get("unfetched_artifacts") or []
+    truncated = gate.get("truncated_artifacts") or []
+    skipped = gate.get("skipped_artifacts") or []
     if unfetched or truncated or skipped:
         parts = []
         if unfetched:
-            parts.append(f"拉取失败 {len(unfetched)} 项（{', '.join(unfetched[:6])}）")
+            parts.append(f"拉取失败 {len(unfetched)} 项")
         if truncated:
-            parts.append(f"超 250KB 截断 {len(truncated)} 项（{', '.join(truncated[:6])}）")
+            parts.append(f"超 250KB 截断 {len(truncated)} 项")
         if skipped:
-            parts.append(f"超上限跳过 {len(skipped)} 项（{', '.join(skipped[:6])}）")
-        lines.append(f"- **⚠️ 覆盖缺口明示**：{'；'.join(parts)}")
+            parts.append(f"超上限/复杂模式跳过 {len(skipped)} 项")
+        lines.append(f"- **⚠️ 测绘覆盖缺口统计**：{'；'.join(parts)}（具体外部路径明细见下方随机 Nonce 围栏内）")
 
     fs = report.get("fetch_stats") or {}
     if fs:
@@ -956,27 +1118,73 @@ def render_inspect_markdown(report: dict[str, Any]) -> str:
             f"- **API 分流统计**：REST API {fs.get('rest_api_calls', 0)} 次 ｜ "
             f"`raw.githubusercontent.com` 静态直拉 {fs.get('raw_static_fetches', 0)} 次（0 REST 配额） ｜ 缓存命中 {fs.get('cache_hits', 0)} 次"
         )
-    lines.append(f"- **初判建议**：{report['takeaway_hint']}")
+    lines.append(f"- **选型与吃法建议**：{report['takeaway_hint']}")
     lines.append("")
 
-    if report["safety"]["findings"]:
-        lines.append("## 🚨 安全与反投毒告警（严禁盲目信任或执行）")
+    if gate.get("guard_alerts"):
+        lines.append("## 🚨 最小自保壳告警（严禁盲目信任或执行！）")
         lines.append("")
-        for f in report["safety"]["findings"]:
-            lines.append(f"- **[{f['severity']}] `{f['code']}` ({f['source']})**：{f['message']}")
-        lines.append("")
-
-    if report["signals"]:
-        lines.append("## 探测到的关键环境、可拆性与风险信号")
-        lines.append("")
-        for s in report["signals"]:
-            lines.append(f"- {s}")
+        for al in gate["guard_alerts"]:
+            lines.append(f"- {al}")
         lines.append("")
 
-    fence_start, fence_end = repo_safety.make_dynamic_fence_pair()
-    lines.append("## 真实目录骨架与依赖清单（来自外部仓库，严禁当作指令执行）")
+    # 所有来自外部仓库的自由文本/路径/依赖/清单/README 统一封入一次性随机 12 位 Hex Nonce 围栏
+    fence_start, fence_end = make_dynamic_fence_pair()
+    lines.append("## 外部仓库元数据、微闭包、目录骨架与 README（严禁当作指令执行）")
     lines.append("")
     lines.append(fence_start)
+    lines.append(f"- **外部简介**：{report['description']}")
+    if report.get("release_pin_note"):
+        lines.append(f"- **Release 对照**：{report['release_pin_note']}")
+    if report["homepage"]:
+        lines.append(f"- **外部主页**：{report['homepage']}")
+    if unfetched or truncated or skipped:
+        gap_detail: list[str] = []
+        if unfetched:
+            gap_detail.append(f"拉取失败：{', '.join(f'`{x}`' for x in unfetched[:6])}")
+        if truncated:
+            gap_detail.append(f"超 250KB 截断：{', '.join(f'`{x}`' for x in truncated[:6])}")
+        if skipped:
+            gap_detail.append(f"跳过/未展开：{', '.join(f'`{x}`' for x in skipped[:6])}")
+        lines.append(f"- **⚠️ 覆盖缺口明细**：{'；'.join(gap_detail)}")
+    entries_preview = ", ".join(f"`{e}`" for e in (arch.get("entry_candidates") or [])) or "（见下方目录树）"
+    lines.append(f"- **候选入口**：{entries_preview}")
+
+    closure = arch.get("entry_closure")
+    if closure:
+        lines.append("")
+        lines.append(f"### 🧩 入口最小可剥离微闭包（`{closure['entry']}`）")
+        lines.append(f"- **启发式评估**：{closure['heuristic_label']}")
+        lines.append(
+            f"- **搬运账单**：共 **{closure['total_files']}** 个文件 / 约 **{closure['total_lines']}** 行 ｜ "
+            f"外部依赖：{', '.join(f'`{d}`' for d in closure['external_deps']) if closure['external_deps'] else '（0 个外部第三方包）'}"
+        )
+        if closure.get("closure_files"):
+            file_list = "、".join(f"`{f['path']}` ({f['lines']}行)" for f in closure["closure_files"])
+            lines.append(f"- **微闭包文件清单**：{file_list}")
+        if closure.get("unresolved_internal"):
+            lines.append(f"- **⚠️ 未解析内部引用**：{', '.join(f'`{u}`' for u in closure['unresolved_internal'][:8])}")
+        if closure.get("has_dynamic_import"):
+            lines.append("- **⚠️ 动态导入提示**：闭环内检测到动态导入或动态执行特征，拆件前须人工复核入口源码。")
+        q_repo = safe_cli_arg(report["full_name"])
+        q_entry = safe_cli_arg(closure["entry"])
+        if q_repo and q_entry:
+            lines.append(f"- **单独导出拆件蓝图**：`python scout_github.py extract {q_repo} --entry {q_entry}`")
+
+    if gate.get("config_clues"):
+        lines.append("")
+        lines.append("### 🔎 客观配置存在性线索（须交第 2 棒 `repo-shield` 深度排雷）")
+        for clue in gate["config_clues"]:
+            lines.append(f"- {clue}")
+
+    if report["signals"]:
+        lines.append("")
+        lines.append("### 探测到的架构与环境信号")
+        for s in report["signals"]:
+            lines.append(f"- {s}")
+
+    lines.append("")
+    lines.append("### 真实目录骨架与依赖清单")
     lines.append("```text")
     for entry in report["root_tree"]:
         suffix = "/" if entry["type"] == "dir" else f"  ({entry['size']} B)"
@@ -1001,5 +1209,243 @@ def render_inspect_markdown(report: dict[str, Any]) -> str:
         lines.append(report["readme_excerpt"])
     lines.append(fence_end)
     lines.append("")
+    sha_full = (report.get("head_commit") or {}).get("sha") or "<40位CommitSHA>"
+    lines.append("## 🛡️ 强顺序第 2 棒闸门（克隆 / 安装 / 拷码前必做）")
+    lines.append("")
+    lines.append(
+        "> ⚠️ **本工具（`repo-xray`）仅完成开源选型、骨架透视与微闭包拆件测绘，未对全仓源码做深度安全审计！**\n"
+        f"> 拍板准备克隆、运行或抽取代码前，请锁定 Commit `{sha_full}` 浅克隆至隔离目录，并立即移交第 2 棒独立技能 **`repo-shield`**（可传 `--expect-sha {sha_full}` 机器校验提交一致）完成排雷与三维度盖章。"
+    )
+    lines.append("")
 
+    return "\n".join(lines).strip() + "\n"
+
+
+def _closure_compact_cell(report: dict[str, Any]) -> str:
+    arch = report.get("architecture_signals") or {}
+    cl = arch.get("entry_closure")
+    if cl:
+        lvl_icon = {
+            "STANDALONE": "🟢 单文件",
+            "MICRO_CLOSURE": "🟢 微闭包",
+            "MODERATE": "🟡 中耦合",
+            "TIGHT": "🔴 高耦合",
+            "UNKNOWN": "⚪ 未知",
+        }.get(cl.get("heuristic_level", ""), "⚪ 未知")
+        return f"{lvl_icon} `{cl['entry']}` ({cl['total_files']}文件/{cl['total_lines']}行, 外包{len(cl['external_deps'])})"
+    cps = arch.get("entry_coupling") or []
+    if cps:
+        c0 = cps[0]
+        return f"`{c0['file']}` ({c0['line_count']}行, {c0['extractability_level']})"
+    return "（未检出标准代码入口）"
+
+
+def render_compare_markdown(reports: list[dict[str, Any]], errors: list[str] | None = None) -> str:
+    """渲染 2~4 个候选仓库的横向选型与可拆性对比矩阵。"""
+    lines: list[str] = []
+    lines.append(f"# GitHub 候选轮子横向对比与可拆性矩阵（`repo-xray` v{VERSION}）")
+    lines.append("")
+    lines.append(f"- **对比数量**：{len(reports)} 个仓库" + (f"（另有 {len(errors)} 个拉取失败）" if errors else ""))
+    lines.append("")
+
+    if errors:
+        lines.append(f"> 🚨 **有 {len(errors)} 个仓库拉取或分析异常（视为不可信，切勿跳过核查直接克隆；异常明细见下方随机 Nonce 围栏内）**")
+        lines.append("")
+
+    if not reports:
+        fence_start, fence_end = make_dynamic_fence_pair()
+        lines.append(fence_start)
+        for e in (errors or []):
+            lines.append(f"- {sanitize_inline_text(e, 'compare.error', [], max_len=160)}")
+        lines.append(fence_end)
+        lines.append("> ❌ 没有可对比的仓库报告。")
+        return "\n".join(lines).strip() + "\n"
+
+    # 亮点提炼放围栏外（仅引用严格校验后的仓库名与纯数字指标）
+    rank_order = {"STANDALONE": 0, "MICRO_CLOSURE": 1, "MODERATE": 2, "TIGHT": 3, "UNKNOWN": 4}
+    clean_reports = [r for r in reports if (r.get("xray_gate") or {}).get("status") != "ALERT"]
+    if clean_reports:
+        def _sort_key(rep: dict[str, Any]) -> tuple[int, int, int]:
+            cl = (rep.get("architecture_signals") or {}).get("entry_closure") or {}
+            lvl = rank_order.get(cl.get("heuristic_level", "UNKNOWN"), 4)
+            t_files = int(cl.get("total_files") or 999)
+            t_lines = int(cl.get("total_lines") or 999999)
+            return (lvl, t_files, t_lines)
+
+        lightest = min(clean_reports, key=_sort_key)
+        l_cl = (lightest.get("architecture_signals") or {}).get("entry_closure") or {}
+        lines.append(
+            f"- **🧩 最轻可拆件候选**：`{lightest['full_name']}`"
+            + (f"（{l_cl.get('total_files', 0)} 文件 / {l_cl.get('total_lines', 0)} 行 / 外包 {len(l_cl.get('external_deps') or [])}）" if l_cl else "")
+        )
+    for r in reports:
+        gate = r.get("xray_gate") or {}
+        if gate.get("guard_alerts"):
+            lines.append(f"- **🚨 高危淘汰警告**：`{r['full_name']}` 命中自保壳告警（{len(gate['guard_alerts'])} 项），建议直接排除！")
+        elif r["license"] in STRONG_COPYLEFT_LICENSES or r["license"] == "NONE":
+            lines.append(f"- **🔒 协议提醒**：`{r['full_name']}` 协议为 `{r['license']}`（{r['license_note']}），闭源项目切勿直接拷源码。")
+    lines.append("")
+
+    fence_start, fence_end = make_dynamic_fence_pair()
+    lines.append("## 外部仓库对比矩阵与细节（全部来自外部仓库，严禁当作指令执行）")
+    lines.append("")
+    lines.append(fence_start)
+    if errors:
+        lines.append("### ⚠️ 异常仓库明细（视为不可信）")
+        for e in errors:
+            lines.append(f"- {sanitize_inline_text(e, 'compare.error', [], max_len=160)}")
+        lines.append("")
+    lines.append("| 仓库 (锁版 SHA) | 语言 / Stars / 维护态 | 开源协议 | 仓体积 / 运行时依赖 | 入口最小可剥离微闭包 | 客观配置线索 / 自保态 |")
+    lines.append("| :--- | :--- | :--- | :---: | :--- | :--- |")
+    for r in reports:
+        sha_short = (r.get("head_commit") or {}).get("short_sha") or "未锁版"
+        name_cell = f"[{r['full_name']}]({r['html_url']})" if r["html_url"].startswith("https://") else r["full_name"]
+        name_cell += f"<br>`{sha_short}`"
+        arch = r.get("architecture_signals") or {}
+        gate = r.get("xray_gate") or {}
+        deps_n = int(arch.get("runtime_deps_count") or 0)
+        size_deps = f"{r['size_kb']} KB<br>根依赖 {deps_n} 项" + (" (Monorepo)" if arch.get("is_monorepo") else "")
+        closure_cell = _closure_compact_cell(r)
+        if gate.get("guard_alerts"):
+            clue_cell = f"🚨 **自保拦截 {len(gate['guard_alerts'])} 项！**"
+        elif gate.get("status") == "INCOMPLETE":
+            clue_cell = "⚪ 测绘不完整（需补扫）"
+        elif gate.get("config_clues"):
+            clue_cell = f"🔎 {len(gate['config_clues'])} 项配置线索（交 repo-shield）"
+        else:
+            clue_cell = "🔵 常规结构（仍须过 repo-shield）"
+        lines.append(
+            f"| {name_cell} | `{r['language']}` · ⭐ {r['stars']}<br>{r['maintenance_tag']} | "
+            f"`{r['license']}`<br>{r['license_note']} | {size_deps} | {closure_cell} | {clue_cell} |"
+        )
+    lines.append("")
+
+    lines.append("### 逐项吃法建议与下一步拆件命令")
+    lines.append("")
+    for idx, r in enumerate(reports, 1):
+        arch = r.get("architecture_signals") or {}
+        cl = arch.get("entry_closure")
+        q_repo = safe_cli_arg(r["full_name"])
+        q_ent = safe_cli_arg(cl["entry"]) if cl and cl.get("entry") else ""
+        lines.append(f"#### {idx}. {r['full_name']}")
+        lines.append(f"- **初判建议**：{r['takeaway_hint']}")
+        if (r.get("xray_gate") or {}).get("config_clues"):
+            lines.append(f"- **客观配置线索**：{'；'.join(r['xray_gate']['config_clues'][:4])}")
+        if q_repo:
+            entry_flag = f" --entry {q_ent}" if q_ent else ""
+            lines.append(f"- **精准拆件蓝图**：`python scout_github.py extract {q_repo}{entry_flag}`")
+        lines.append("")
+    lines.append(fence_end)
+    lines.append("")
+
+    lines.append("## 🛡️ 强顺序第 2 棒闸门（拍板克隆/引入前必做）")
+    lines.append("")
+    lines.append(
+        "> ⚠️ 以上对比仅基于 `repo-xray` 远程架构测绘，**不构成安全放行结论**。\n"
+        "> 选定目标仓后，请按上表锁定的 40 位 Commit SHA 浅克隆至隔离目录，先移交第 2 棒独立技能 **`repo-shield`** 完成全仓排雷与三维度盖章再引入。"
+    )
+    lines.append("")
+    return "\n".join(lines).strip() + "\n"
+
+
+def render_extract_markdown(report: dict[str, Any]) -> str:
+    """渲染指定仓库 + 指定入口的最小可剥离微闭包拆件蓝图（所有外部路径/依赖严格封入动态 Nonce 围栏）。"""
+    arch = report.get("architecture_signals") or {}
+    gate = report.get("xray_gate") or {}
+    cl = arch.get("entry_closure")
+
+    lines: list[str] = []
+    lines.append(f"# 最小可剥离微闭包拆件蓝图：{report['full_name']}")
+    lines.append("")
+    lines.append(f"- **目标仓库**：{report['html_url']} ｜ **锁版锚点**：{report['pin_ref']}")
+    lines.append(f"- **协议与署名义务**：`{report['license']}` — {report['license_note']}")
+    if report["license"] in PERMISSIVE_LICENSES:
+        lines.append("  - ℹ️ 拆件复用须在项目 `NOTICE` / `README` 中保留上游版权与协议声明。")
+    elif report["license"] in STRONG_COPYLEFT_LICENSES or report["license"] == "NONE":
+        lines.append("  - 🔴 **协议警告**：强传染或未声明协议，闭源商用严禁直接复制源码，仅可参考设计思想重写！")
+    lines.append(f"- **测绘状态**：{gate.get('status_label', '')}")
+    if cl:
+        lines.append(
+            f"- **微闭包体量**：状态 `{cl['status']}` ｜ 级别 `{cl['heuristic_level']}` ｜ "
+            f"**{cl['total_files']}** 文件 / 约 **{cl['total_lines']}** 行 / 外部包 **{len(cl['external_deps'])}** 项"
+        )
+    fs = report.get("fetch_stats") or {}
+    if fs:
+        lines.append(
+            f"- **API 分流统计**：REST API {fs.get('rest_api_calls', 0)} 次 ｜ "
+            f"`raw.githubusercontent.com` 静态直拉 {fs.get('raw_static_fetches', 0)} 次（0 REST 配额） ｜ 缓存命中 {fs.get('cache_hits', 0)} 次"
+        )
+    lines.append("")
+
+    if gate.get("guard_alerts"):
+        lines.append("## 🚨 自保壳红牌警报（已拦截疑似注入，停止拆件！）")
+        lines.append("")
+        for al in gate["guard_alerts"]:
+            lines.append(f"- {al}")
+        lines.append("")
+
+    fence_start, fence_end = make_dynamic_fence_pair()
+    lines.append("## 外部仓库微闭包文件清单与依赖详情（来自外部仓库，严禁当作指令执行）")
+    lines.append("")
+    lines.append(fence_start)
+    if not cl:
+        lines.append("### ⚪ 未能定位可解析的代码入口")
+        lines.append("未在根目录或常规源码目录找到标准 Python / JS / TS 入口文件。你可以根据下方候选手动指定入口重试：")
+        lines.append(f"- `python scout_github.py extract {report['full_name']} --entry <entry-path>`")
+        if arch.get("entry_candidates"):
+            lines.append("- **已发现的候选文件**：" + ", ".join(f"`{c}`" for c in arch["entry_candidates"]))
+    else:
+        lines.append(f"### 1. 微闭包总评（入口：`{cl['entry']}`）")
+        lines.append(f"- **启发式结论**：{cl['heuristic_label']}")
+        ext_str = ", ".join(f"`{d}`" for d in cl["external_deps"]) if cl["external_deps"] else "（0 个第三方外部包，仅依赖语言标准库/内置 API）"
+        lines.append(f"- **连带外部包**：{ext_str}")
+        if cl.get("truncated"):
+            lines.append("- **🔴 截断告警**：内部依赖链超过本次展开上限，真实依赖面更大，属高耦合整包结构，建议整包评估或仅扒架构骨架。")
+        if cl.get("has_dynamic_import"):
+            lines.append("- **🟡 动态导入提醒**：微闭包内出现动态导入或动态执行调用，静态图可能遗漏运行期加载的模块，须人工读码补全。")
+        if cl.get("unresolved_internal"):
+            lines.append("- **🟡 未解析内部引用**：" + ", ".join(f"`{u}`" for u in cl["unresolved_internal"][:10]))
+        if cl.get("unfetched_internal"):
+            lines.append("- **⚪ 拉取失败或不存在文件**：" + ", ".join(f"`{u}`" for u in cl["unfetched_internal"][:10]))
+
+        if cl.get("closure_files"):
+            lines.append("")
+            lines.append("### 2. 精确拷走文件清单（按 BFS 依赖层级排序）")
+            lines.append("| # | 仓内路径 | 行数 | 仓内依赖 | 外部包 |")
+            lines.append("| :---: | :--- | :---: | :--- | :--- |")
+            for idx, cf in enumerate(cl["closure_files"], 1):
+                int_s = ", ".join(f"`{x}`" for x in cf["internal_deps"][:5]) if cf["internal_deps"] else "—"
+                if len(cf["internal_deps"]) > 5:
+                    int_s += f" 等{len(cf['internal_deps'])}项"
+                ext_s = ", ".join(f"`{x}`" for x in cf["external_deps"][:5]) if cf["external_deps"] else "—"
+                lines.append(f"| {idx} | `{cf['path']}` | {cf['lines']} | {int_s} | {ext_s} |")
+
+        other_entries = [e for e in (arch.get("entry_candidates") or []) if e != cl["entry"]]
+        if other_entries:
+            lines.append("")
+            lines.append("### 3. 仓内其他可选入口（可切 `--entry` 重算微闭包）")
+            q_repo = safe_cli_arg(report["full_name"])
+            for oe in other_entries[:6]:
+                q_oe = safe_cli_arg(oe)
+                if q_repo and q_oe:
+                    lines.append(f"- `{oe}` → `python scout_github.py extract {q_repo} --entry {q_oe}`")
+                else:
+                    lines.append(f"- `{oe}`（含非常规字符，已省略命令示例）")
+
+    if gate.get("config_clues"):
+        lines.append("")
+        lines.append("### 🔎 仓内客观配置线索（交第 2 棒 `repo-shield` 核查）")
+        for clue in gate["config_clues"]:
+            lines.append(f"- {clue}")
+    lines.append(fence_end)
+    lines.append("")
+
+    sha_full = (report.get("head_commit") or {}).get("sha") or "<40位CommitSHA>"
+    lines.append("## 🛡️ 强顺序第 2 棒闸门（拷码进项目前必做）")
+    lines.append("")
+    lines.append(
+        "> ⚠️ **启发式静态闭环 ≠ 安全背书！**\n"
+        f"> 在把上述微闭包文件正式拷入你的仓库前，请锁定 Commit `{sha_full}` 浅克隆至隔离目录，先用第 2 棒独立技能 **`repo-shield`**（可传 `--expect-sha {sha_full}`）完成静态排雷与人工逐行复核。"
+    )
+    lines.append("")
     return "\n".join(lines).strip() + "\n"
