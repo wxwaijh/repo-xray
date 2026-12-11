@@ -4,21 +4,35 @@ build_workbuddy_zips.py — 一键为 skills/ 下每个独立技能构建符合 
 
 每个产出的 `<skill-name>-workbuddy.zip` 均满足：
 - 解压根目录直接可见 SKILL.md（无外层多余目录）；
-- 自动排除 __pycache__、*.pyc、.DS_Store、Thumbs.db；
-- 构建后自动执行 validate_skill_dir + validate_zip 双向校验。
+- 严禁打包符号链接，自动排除 __pycache__、*.pyc、.DS_Store、Thumbs.db；
+- 支持 SOURCE_DATE_EPOCH 实现可复现构建；
+- 构建后自动执行 validate_skill_dir + validate_zip（含逐文件 SHA-256 源码一致性比对）。
 """
 
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import hashlib
+import os
 import sys
 import zipfile
 from pathlib import Path
 
-from validate_skill import validate_skill_dir, validate_zip
+from validate_skill import _is_symlink_or_junction, validate_skill_dir, validate_zip
 
 IGNORED_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
+
+
+def _deterministic_zip_time() -> tuple[int, int, int, int, int, int] | None:
+    raw = os.environ.get("SOURCE_DATE_EPOCH", "").strip()
+    if not raw:
+        return None
+    ts = int(raw)
+    t = dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc)
+    if t.year < 1980:
+        return (1980, 1, 1, 0, 0, 0)
+    return (t.year, t.month, t.day, t.hour, t.minute, t.second)
 
 
 def build_zip(skill_dir: Path, out_zip: Path) -> list[str]:
@@ -27,17 +41,27 @@ def build_zip(skill_dir: Path, out_zip: Path) -> list[str]:
     out_zip.parent.mkdir(parents=True, exist_ok=True)
 
     packed: list[str] = []
-    files = sorted(
-        (p for p in skill_dir.rglob("*") if p.is_file()),
-        key=lambda p: p.relative_to(skill_dir).as_posix(),
-    )
+    all_entries = sorted(skill_dir.rglob("*"), key=lambda p: p.relative_to(skill_dir).as_posix())
+    for p in all_entries:
+        if _is_symlink_or_junction(p):
+            raise ValueError(f"拒绝打包符号链接或目录联接：{p.relative_to(skill_dir).as_posix()}")
+
+    files = [p for p in all_entries if p.is_file()]
+    fixed_dt = _deterministic_zip_time()
+
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for file_path in files:
             rel = file_path.relative_to(skill_dir)
             if "__pycache__" in rel.parts or file_path.suffix == ".pyc" or file_path.name in IGNORED_NAMES:
                 continue
             arcname = rel.as_posix()
-            zf.write(file_path, arcname=arcname)
+            if fixed_dt is not None:
+                zinfo = zipfile.ZipInfo(filename=arcname, date_time=fixed_dt)
+                zinfo.compress_type = zipfile.ZIP_DEFLATED
+                zinfo.external_attr = 0o100644 << 16
+                zf.writestr(zinfo, file_path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+            else:
+                zf.write(file_path, arcname=arcname)
             packed.append(arcname)
     return packed
 
@@ -51,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
                 pass
 
     repo_root = Path(__file__).resolve().parent.parent
-    parser = argparse.ArgumentParser(description="批量构建 WorkBuddy 开放平台双独立技能 ZIP 包")
+    parser = argparse.ArgumentParser(description="批量构建 WorkBuddy 开放平台独立技能 ZIP 包")
     parser.add_argument("--skills-root", default=str(repo_root / "skills"), help="skills 根目录")
     parser.add_argument("--out-dir", default=str(repo_root / "dist"), help="输出目录（默认 dist/）")
     args = parser.parse_args(argv)
@@ -72,7 +96,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         out_zip = out_dir / f"{sd.name}-workbuddy.zip"
         packed = build_zip(sd, out_zip)
-        zerrs = validate_zip(out_zip)
+        zerrs = validate_zip(out_zip, skill_dir=sd)
         if zerrs:
             print(f"[FAIL] {out_zip.name} 打包校验失败：", file=sys.stderr)
             for e in zerrs:

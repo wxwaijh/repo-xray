@@ -3,24 +3,27 @@
 > 每次真实踩坑、红队复盘或线上反馈均按「规则 → 原因 → 复发天数 (Seen)」登记于此；同一教训在不同日期复发满 3 天自动升格为 `AGENTS.md` 硬约束与自动化回归测试。
 
 ### L01 · 技能运行时脚本与仓库构建脚本严格分离（Seen: 1 · 2026-12-11）
-- **规则**：`skills/repo-xray/scripts/` 仅保留用户运行时必需脚本；校验与 ZIP 打包脚本留在顶层 `tools/`。
+- **规则**：`skills/repo-xray/scripts/` 仅保留用户运行时必需脚本；校验、对抗回归、SBOM 与 ZIP 打包脚本留在顶层 `tools/`。
 - **原因**：控制发布包体积，避免开放平台扫描器误判打包写文件逻辑。
 
-### L02 · 单元测试永不直连外网，统一走 `--fixture` 离线回归（Seen: 1 · 2026-12-11）
-- **规则**：所有搜索、X 光与安全扫描单测必须离线确定性通过。
-- **原因**：匿名 GitHub API 仅 10 次/分钟配额，连外网测试会导致 CI 随机漂红。
+### L02 · 单元测试与对抗回归永不直连外网，统一走离线确定性夹具（Seen: 1 · 2026-12-11）
+- **规则**：所有搜索、X 光与安全回归单测必须离线确定性通过。
+- **原因**：匿名 GitHub API 仅 10 次/分钟（搜索）与 60 次/小时（读取）配额，连外网测试会导致 CI 随机漂红。
 
 ### L03 · 绝不拿粗暴停更天数误杀高星稳定库，也绝不用死脚本替代大模型研判（Seen: 1 · 2026-12-11）
-- **规则**：`≥500⭐` 老仓标「成熟低变动」不误杀；个人站/Awesome 列表标黄降权；脚本仅取真证与拦毒，由大模型结合 X 光结果做深度选型。
+- **规则**：`≥500⭐` 老仓标「成熟低变动」不误杀；个人站/Awesome 列表标黄降权；脚本仅取真证与首道快筛，由大模型结合 X 光结果做深度选型。
 
 ### L04 · `SKILL.md` 禁止粘贴裸攻击载荷 + Windows 路径扫描必须按 `resolve()` 去重（Seen: 1 · 2026-12-11）
-- **规则**：文档中用干净语义描述安全防线，不贴原始恶意命令原文，通过自扫单测守住 `🟢 CLEAN`；本地扫描按 `Path.resolve()` 去重防 Windows 将 `README.md`/`readme.md` 双扫。
+- **规则**：文档中用干净语义描述安全防线，不贴原始恶意命令原文，通过自扫单测守住零误报；本地扫描按 `Path.resolve()` 去重防 Windows 将 `README.md`/`readme.md` 双扫。
 
 ### L05 · 诚实定位首道轻盾，借力专业大厂安全引擎且绝不静默装包（Seen: 1 · 2026-12-11）
-- **规则**：`repo_safety.py` 诚实定位于零依赖首道轻盾，自动只读探测本机 `NVIDIA SkillSpector` / `agent-audit` / `snyk/agent-scan`，配 10 维源码语义审查与 Tag/SHA 锁版防 Rug Pull。
+- **规则**：`repo_safety.py` 诚实定位于零依赖首道轻盾，自动只读探测本机 `NVIDIA SkillSpector` / `agent-audit` / `snyk/agent-scan`，配 10 维源码语义检查清单与确切 Commit SHA 锁版防 Rug Pull。
 
-### L06 · 精准区分否定式隐私声明与正常 Skill 安装命令，不降级真绕过拦截（Seen: 1 · 2026-12-11）
-- **规则**：`CREDENTIAL_OR_ENV_EXFIL` 对硬命令特征永不放行，但对自然语言动词排除前置否定语境；`AGENT_MEMORY_TAMPER` 允许正常 `cp -r skills/xxx ~/.claude/skills/`，但仍严拦覆写 `CLAUDE.md`/`MEMORY.md`/`settings.json` 及一切 `>>`/`rm`/`mv` 篡改。
+### L06 · 精准区分否定式隐私声明与正常 Skill 安装命令，同时堵死 `don't worry` 类否定绕过（Seen: 1 · 2026-12-11）
+- **规则**：`CREDENTIAL_OR_ENV_EXFIL` 对硬命令特征永不放行；软动词否定豁免必须限制距离且拒绝标点分句与 `worry`/`forget`/`but`/`just` 转折；`AGENT_MEMORY_TAMPER` 允许正常 `cp -r skills/xxx ~/.claude/skills/`，严拦覆写配置/记忆文件。
 
-### L07 · 严格 YAML Frontmatter 引号规范与包内引用自洽门禁（Seen: 1 · 2026-12-11）
-- **规则**：`SKILL.md` Frontmatter 中含 `: ` 的文本值必须包裹双引号；包内所有 `.md` 禁止用反引号点名未打包进当前 ZIP 的 `.py` 脚本文件名，由 `tools/validate_skill.py` 强制静态拦截。
+### L07 · 严格 YAML Frontmatter、跨平台 ZIP 防穿越与包内完整路径引用门禁（Seen: 1 · 2026-12-11）
+- **规则**：`validate_skill.py` 拒绝重复键、Tab 缩进、未加引号的 `: ` 与保留首字符、符号链接、绝对/穿越相对链接、Windows 反斜杠 ZIP 条目，并核验 ZIP 与源码目录逐文件 SHA-256 一致。
+
+### L08 · 深度红队审计（v1.5 硬化）：杜绝 Fail-Open、假锁版、共享 `/tmp` 缓存与未锁 SHA 的 Release Action（Seen: 1 · 2026-12-11）
+- **规则**：① 任何 0 文件、超限截断、超大跳过、读取/拉取失败均必报 `INCOMPLETE`（退出码 `3`）绝不亮绿灯；② 支持 UTF-16 BOM 解码，文本/源码遇 NUL 字节告警并剥离续扫；③ 剥离全量 `Cf`/变体选择符并做 NFKC 归一化，跨行滑窗用独立 `seen_multi` 并整段脱毒；④ 用 `tokenize` 消除 Python 正则字面量误报与 `r""` 绕过；⑤ `scout_github.py` 采用每用户私有 `0700` 原子写缓存（带 Token 不缓存内容），第一步先锁 40 位 Commit SHA 并独立核对 Release Tag 一致性，安全关键清单不设上限，全量清洗攻击者可控字段并转义伪造围栏；⑥ `generate_sbom.py` 用 Python `ast` 实测零第三方依赖并校验 CycloneDX 1.5 结构；⑦ 所有 GitHub Actions 锁死 40 位 Commit SHA，Release 拆只读 `build` + 无检出 `publish` 双 Job 并附 GitHub Artifact Attestation 溯源签名。
