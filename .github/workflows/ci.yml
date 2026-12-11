@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run full offline regression suite
+        run: python -B -m unittest discover -s tests -v
+      - name: Validate skill & build WorkBuddy ZIP
+        run: python -B tools/build_workbuddy_zips.py --out-dir dist
+      - name: Self-scan repo-xray for zero false positives
+        run: python -B skills/repo-xray/scripts/repo_safety.py skills/repo-xray

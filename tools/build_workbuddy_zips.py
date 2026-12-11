@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""
+build_workbuddy_zips.py — 一键为 skills/ 下每个独立技能构建符合 WorkBuddy 开放平台 (open.workbuddy.cn) 规范的独立 ZIP 包。
+
+每个产出的 `<skill-name>-workbuddy.zip` 均满足：
+- 解压根目录直接可见 SKILL.md（无外层多余目录）；
+- 自动排除 __pycache__、*.pyc、.DS_Store、Thumbs.db；
+- 构建后自动执行 validate_skill_dir + validate_zip 双向校验。
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import sys
+import zipfile
+from pathlib import Path
+
+from validate_skill import validate_skill_dir, validate_zip
+
+IGNORED_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
+
+
+def build_zip(skill_dir: Path, out_zip: Path) -> list[str]:
+    skill_dir = skill_dir.resolve()
+    out_zip = out_zip.resolve()
+    out_zip.parent.mkdir(parents=True, exist_ok=True)
+
+    packed: list[str] = []
+    files = sorted(
+        (p for p in skill_dir.rglob("*") if p.is_file()),
+        key=lambda p: p.relative_to(skill_dir).as_posix(),
+    )
+    with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for file_path in files:
+            rel = file_path.relative_to(skill_dir)
+            if "__pycache__" in rel.parts or file_path.suffix == ".pyc" or file_path.name in IGNORED_NAMES:
+                continue
+            arcname = rel.as_posix()
+            zf.write(file_path, arcname=arcname)
+            packed.append(arcname)
+    return packed
+
+
+def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+    repo_root = Path(__file__).resolve().parent.parent
+    parser = argparse.ArgumentParser(description="批量构建 WorkBuddy 开放平台双独立技能 ZIP 包")
+    parser.add_argument("--skills-root", default=str(repo_root / "skills"), help="skills 根目录")
+    parser.add_argument("--out-dir", default=str(repo_root / "dist"), help="输出目录（默认 dist/）")
+    args = parser.parse_args(argv)
+
+    skills_root = Path(args.skills_root)
+    out_dir = Path(args.out_dir)
+    skill_dirs = sorted(p for p in skills_root.iterdir() if p.is_dir() and (p / "SKILL.md").is_file())
+    if not skill_dirs:
+        print(f"[FAIL] 未在 {skills_root} 发现任何技能目录", file=sys.stderr)
+        return 1
+
+    for sd in skill_dirs:
+        errs = validate_skill_dir(sd)
+        if errs:
+            print(f"[FAIL] {sd.name} 源目录校验失败：", file=sys.stderr)
+            for e in errs:
+                print(f"  - {e}", file=sys.stderr)
+            return 1
+        out_zip = out_dir / f"{sd.name}-workbuddy.zip"
+        packed = build_zip(sd, out_zip)
+        zerrs = validate_zip(out_zip)
+        if zerrs:
+            print(f"[FAIL] {out_zip.name} 打包校验失败：", file=sys.stderr)
+            for e in zerrs:
+                print(f"  - {e}", file=sys.stderr)
+            return 1
+        sha256 = hashlib.sha256(out_zip.read_bytes()).hexdigest().upper()
+        size_kb = out_zip.stat().st_size / 1024
+        print(f"[PASS] {out_zip} ({size_kb:.1f} KB, {len(packed)} 文件) SHA256={sha256[:12]}...{sha256[-6:]}")
+        for item in packed:
+            print(f"  + {item}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
