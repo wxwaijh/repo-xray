@@ -27,3 +27,6 @@
 
 ### L08 · 深度红队审计（v1.5 硬化）：杜绝 Fail-Open、假锁版、共享 `/tmp` 缓存与未锁 SHA 的 Release Action（Seen: 1 · 2026-12-11）
 - **规则**：① 任何 0 文件、超限截断、超大跳过、读取/拉取失败均必报 `INCOMPLETE`（退出码 `3`）绝不亮绿灯；② 支持 UTF-16 BOM 解码，文本/源码遇 NUL 字节告警并剥离续扫；③ 剥离全量 `Cf`/变体选择符并做 NFKC 归一化，跨行滑窗用独立 `seen_multi` 并整段脱毒；④ 用 `tokenize` 消除 Python 正则字面量误报与 `r""` 绕过；⑤ `scout_github.py` 采用每用户私有 `0700` 原子写缓存（带 Token 不缓存内容），第一步先锁 40 位 Commit SHA 并独立核对 Release Tag 一致性，安全关键清单不设上限，全量清洗攻击者可控字段并转义伪造围栏；⑥ `generate_sbom.py` 用 Python `ast` 实测零第三方依赖并校验 CycloneDX 1.5 结构；⑦ 所有 GitHub Actions 锁死 40 位 Commit SHA，Release 拆只读 `build` + 无检出 `publish` 双 Job 并附 GitHub Artifact Attestation 溯源签名。
+
+### L09 · 真实六大名仓“打野”实战校准与模块化瘦身（v1.6）（Seen: 1 · 2026-12-11）
+- **规则**：① 引用脚本追踪必须先判 `cand.is_file()` 真实存在再计入上限，杜绝扩展名猜想制造幽灵未扫文件；② 远程 `inspect` 存在未拉取源码时严禁亮绿灯，必报 `PARTIAL_REMOTE` 并自动沿 `SKILL.md`/Hooks 引用链与核心入口做零 REST 抽检；③ 仅将真正含 `pyvenv.cfg`/`activate` 的 `env` 视为虚拟环境跳过，严禁误跳过 `axios/lib/env/` 类业务源码目录；④ 区分常规无外连构建/Git/DevContainer 钩子（`REVIEW`）与自定义/恶意钩子（`HIGH`/`CRITICAL`），并对 Python 单元测试中无真实执行汇的纯字符串样例免报假 `CRITICAL`（真 `os.system`/`subprocess` 仍必抓）；⑤ 对 `README` 与各模块实行跨文件版本号一致性 CI 测试，每次大改后必须对真实世界著名仓库跑一轮实测校准。
